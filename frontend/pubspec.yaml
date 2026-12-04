@@ -1,0 +1,26 @@
+name: elysia_frontend
+description: 爱莉希雅（Elysia）前端界面层，通过 HTTP / WebSocket 与 Python 主体核心通信。
+publish_to: "none"
+version: 0.1.0
+
+environment:
+  sdk: ">=3.0.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  material_ui: ^1.11.0
+  shared_preferences: ^2.5.6
+  url_launcher: ^6.3.3
+
+dev_dependencies:
+  flutter_lints: ^6.0.0
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true
+  # 静态立绘素材目录：放入 <情绪键>.png 即可按状态切换
+  assets:
+    - assets/portrait/
+

@@ -1,0 +1,49 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 运行数据与日志（含本地生成的密钥、SQLite、备份）
+data/
+logs/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.log
+
+# 环境变量与本地配置
+.env
+.env.local
+.env.*.local
+
+# 编辑器与系统文件
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# 本地快捷方式（含机器专属绝对路径，不入库）
+*.lnk
+
+# 虚拟环境
+.venv/
+venv/
+env/
+
+# Qoder 工作区监督：提交共享 Hook，忽略本机运行状态
+.qoder/supervisor/
+.qoder/settings.local.json
+
+# Live2D SDK 与本机构建第三方包（许可证/体积审查前不入库）
+frontend/windows/third_party/
+
+# 含本机路径、记忆 ID 或私人学习记录的本地文档
+/ELYSIA项目交接书.md
+/docs/language_phase1_integration.json
+/docs/language_phase1_integration_release.json
+/docs/红楼梦逐回记忆排查_2026-11-19.md
+/docs/古典原典共读记录.md

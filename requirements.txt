@@ -1,0 +1,8 @@
+# 核心运行时使用 Python 3.10+ 标准库：
+# sqlite3 / urllib / hashlib / hmac / secrets / dataclasses / unittest
+#
+# 若后续接入真实服务，可在本文件追加，例如：
+# cryptography>=42      # 将占位字段加密替换为 AES-GCM
+# httpx>=0.27           # 替换 urllib 模型调用
+imageio-ffmpeg>=0.5.1   # 随包提供 FFmpeg，用于本地视频关键帧与音轨提取
+Pillow>=12.2            # QQ 图片校验、缩放和剥离元数据
