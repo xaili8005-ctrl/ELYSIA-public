@@ -159,6 +159,7 @@ class Elysia:
         self.goals.recover_expired_executions()
         boot_id = self.ais.continuity.record_boot()
         self.runtime.register_device(self.subject.device_id, "primary-device")
+        recovered_sleep = self.sleep.reconcile_on_startup()
         if not self.ais.latest_baseline():
             self.ais.establish_baseline()
         verification = self.ais.verify()
@@ -173,7 +174,8 @@ class Elysia:
                 "ais_ok": verification["ok"],
             },
         )
-        if verification["ok"] and not self.sleep.sleeping:
+        # Recovery closes the interrupted session while preserving the durable message queue.
+        if verification["ok"] and not recovered_sleep and not self.sleep.sleeping:
             self.sleep.wake()
         return {
             "boot_id": boot_id,
@@ -316,7 +318,10 @@ class Elysia:
         if model_response is not None and model_response.provider not in {
             "local-context", "local-chat-recall"
         }:
-            reply = guard_grounding(model_response.text, text, turn_context.history, turn_context.quoted_message)
+            reply = guard_grounding(
+                model_response.text, text, turn_context.history, turn_context.quoted_message,
+                trace=turn_trace,
+            )
             if reply == model_response.text:
                 reply = guard_reply(reply, turn_context)
             turn_trace["reply_guard_rewritten"] = reply != model_response.text
@@ -723,11 +728,13 @@ class Elysia:
     def dreams(self, limit: int = 20) -> list[dict[str, Any]]:
         return self.sleep.dreams(limit)
 
-    def decide_dream(self, dream_id: str, decision: str, note: str = "") -> dict[str, Any]:
-        result = self.sleep.decide_dream(dream_id, decision, note=note)
-        if result.get("memory"):
-            self.ais.confirm_after_change("特殊梦境记忆保留")
-        return result
+    def decide_dream(
+        self, dream_id: str, decision: str, note: str = "", *,
+        requester_kind: str = "subject", level: str = "A4",
+    ) -> dict[str, Any]:
+        return self.sleep.decide_dream(
+            dream_id, decision, note=note, requester_kind=requester_kind, level=level,
+        )
 
     def decay_dream_echoes(self, elapsed_hours: float) -> dict[str, Any]:
         return self.sleep.echo_decay(elapsed_hours)
@@ -736,7 +743,9 @@ class Elysia:
     def create_goal(self, title: str, description: str = "", **kwargs: Any) -> dict[str, Any]:
         return self.goals.create_goal(title, description, **kwargs)
 
-    def execute_goal(self, goal_id: str, user_authorized: bool = False) -> dict[str, Any]:
+    def execute_goal(
+        self, goal_id: str, user_authorized: bool = False, *, grant_id: str | None = None,
+    ) -> dict[str, Any]:
         if self.ais.safe_mode or self.subject.state.safe_mode:
             return {
                 "executed": False,
@@ -749,7 +758,7 @@ class Elysia:
                 "reason": "重要写入已暂停，目标执行未开始",
                 "goal": self.goals.get(goal_id),
             }
-        result = self.goals.execute(goal_id, user_authorized=user_authorized)
+        result = self.goals.execute(goal_id, user_authorized=user_authorized, grant_id=grant_id)
         if result.get("executed"):
             self.ais.confirm_after_change("自主目标执行后的经验写入")
             # 学习环信号通道 2：未完成目标 → 知识缺口

@@ -161,6 +161,63 @@ class VectorRecallTests(unittest.TestCase):
         self.assertIsNotNone(row, "写入记忆应同步存储向量")
         self.assertEqual(row["model"], "fake-semantic-test")
 
+    def test_embedding_releases_outer_write_guard_and_discard_after_deletion(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from unittest.mock import patch
+
+        entered, release = Event(), Event()
+        content = "synthetic blocked embedding"
+        embed = self.memory.embeddings.embed
+
+        def blocked(texts):
+            if texts == [content]:
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError("test embedding was not released")
+            return embed(texts)
+
+        def write_guarded():
+            with self.system.subject.important_write_guard() as allowed:
+                self.assertTrue(allowed)
+                with self.memory.db.transaction(immediate=True):
+                    return self.harness.write_memory(content)
+
+        def delete_during_embedding():
+            row = self.memory.db.query_one("SELECT id FROM memories WHERE content=?", (content,))
+            self.memory.delete(row["id"], reason="test", authorized_by="elysia")
+            return row["id"]
+
+        with patch.object(self.memory.embeddings, "embed", side_effect=blocked), ThreadPoolExecutor(2) as pool:
+            writer = pool.submit(write_guarded)
+            try:
+                self.assertTrue(entered.wait(3))
+                memory_id = pool.submit(delete_during_embedding).result(timeout=2)
+            finally:
+                release.set()
+            self.assertEqual(writer.result(timeout=3).id, memory_id)
+        self.assertIsNone(self.memory.db.query_one("SELECT 1 FROM memory_vectors WHERE memory_id=?", (memory_id,)))
+
+    def test_outer_rollback_discards_pending_embeddings(self) -> None:
+        from unittest.mock import patch
+
+        with patch.object(self.memory.embeddings, "embed", wraps=self.memory.embeddings.embed) as embed:
+            with self.assertRaisesRegex(RuntimeError, "abort"):
+                with self.memory.db.transaction(immediate=True):
+                    memory = self.harness.write_memory("synthetic rolled-back memory")
+                    raise RuntimeError("abort")
+            embed.assert_not_called()
+        self.assertIsNone(self.memory.db.query_one("SELECT 1 FROM memories WHERE id=?", (memory.id,)))
+
+    def test_memory_deleted_before_outer_commit_is_not_sent_for_embedding(self) -> None:
+        from unittest.mock import patch
+
+        with patch.object(self.memory.embeddings, "embed", wraps=self.memory.embeddings.embed) as embed:
+            with self.memory.db.transaction(immediate=True):
+                memory = self.harness.write_memory("synthetic deleted before commit")
+                self.memory.delete(memory.id, reason="test", authorized_by="elysia")
+            embed.assert_not_called()
+
     def test_semantic_bridge_recalls_without_lexical_overlap(self) -> None:
         self.harness.write_memory("我曾经养过一只名叫小白的猫。")
         self._reembed()

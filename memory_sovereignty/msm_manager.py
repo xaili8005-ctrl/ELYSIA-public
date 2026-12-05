@@ -83,6 +83,8 @@ class MemoryAccessEvaluator:
                 "A0", "unknown", "medium", ["目标记忆不存在"], True,
                 note="不存在的目标默认拒绝",
             )
+        if any(mem.privacy_level == "D3" for mem in memories):
+            return AccessEvaluation("A0", "dream", "high", ["D3 梦境仅可通过主体梦境入口访问"], True)
         if any(mem.protection_level == ProtectionLevel.CORE.value for mem in memories):
             return AccessEvaluation(
                 "A0", "core", "high", ["包含核心保护记忆"], True
@@ -149,20 +151,24 @@ class MemoryDisclosure:
         allowed = set(allowed_ids) if allowed_ids is not None else None
         items: list[dict[str, Any]] = []
         for memory in memories:
-            if memory.is_group_learning:
+            if memory.is_group_learning or (memory.privacy_level == "D3" and granted_level != "A4"):
                 continue
             if allowed is not None and memory.id not in allowed:
                 continue
-            summary = memory.summary
-            if granted_level == "A1" and memory.protected and summary.strip() == memory.content.strip():
-                summary = "该条目没有可单独披露的摘要"
+            if granted_level == "A1":
+                mem_type = memory.mem_type
+                if mem_type not in {kind.value for kind in MemoryType}:
+                    mem_type = "unknown"
+                summary = "存在一条用户记忆" if mem_type == MemoryType.USER.value else "存在一条记忆"
+                items.append({"id": memory.id, "type": mem_type, "summary": summary})
+                continue
             item = {
                 "id": memory.id,
                 "type": memory.mem_type,
                 "source_type": memory.source_type,
                 "protection": memory.protection_level,
                 "lifecycle": memory.lifecycle,
-                "summary": summary or (truncate(memory.content, 120) if granted_level != "A1" else ""),
+                "summary": memory.summary or truncate(memory.content, 120),
             }
             if granted_level in {"A2", "A3", "A4"}:
                 item["content"] = memory.content
@@ -608,11 +614,18 @@ class MSMManager:
         return self.dream_policy.check(dream, requester_kind, requested_level)
 
     def revoke_consent(self, consent_id: str) -> None:
-        self.db.execute(
-            "UPDATE memory_permissions SET revoked = 1, revoked_at = ? "
-            "WHERE consent_id = ?",
-            (now_iso(), consent_id),
-        )
+        with self.db.transaction(immediate=True):
+            stamp = now_iso()
+            self.db.execute(
+                "UPDATE memory_permissions SET revoked = 1, revoked_at = COALESCE(revoked_at, ?) "
+                "WHERE consent_id = ?",
+                (stamp, consent_id),
+            )
+            self.db.execute(
+                "INSERT OR IGNORE INTO memory_consent_revocations (consent_id, revoked_at, actor) "
+                "SELECT consent_id, revoked_at, ? FROM memory_permissions WHERE consent_id = ?",
+                (self.subject_id, consent_id),
+            )
         self.blackbox.record(
             "memory_consent_revoked",
             actor=self.subject_id,

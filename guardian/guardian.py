@@ -29,13 +29,7 @@ class ResourceGrant:
     scope: str
     issued_at: str
     expires_at: str
-    revoked: bool = False
     granted_by: str = "user"
-
-    def active(self) -> bool:
-        from core.utils import parse_iso
-
-        return not self.revoked and now() < parse_iso(self.expires_at)
 
 
 class SafetyBoundary:
@@ -60,43 +54,63 @@ class SafetyBoundary:
 
 
 class ResourceAuthorization:
-    def __init__(self, blackbox: BlackboxManager | None = None) -> None:
-        self.grants: dict[str, ResourceGrant] = {}
+    def __init__(self, db: Database, blackbox: BlackboxManager | None = None) -> None:
+        self.db = db
         self.blackbox = blackbox
 
     def grant(
         self, resource: str, scope: str, *, ttl_hours: float = 1.0,
         granted_by: str = "user",
     ) -> ResourceGrant:
+        stamp = now()
         grant = ResourceGrant(
             grant_id=new_id("grant"),
             resource=resource,
             scope=scope,
-            issued_at=now_iso(),
-            expires_at=(now() + timedelta(hours=ttl_hours)).isoformat(timespec="seconds"),
+            issued_at=stamp.isoformat(timespec="microseconds"),
+            expires_at=(stamp + timedelta(hours=ttl_hours)).isoformat(timespec="microseconds"),
             granted_by=granted_by,
         )
-        self.grants[grant.grant_id] = grant
-        if self.blackbox:
-            self.blackbox.record(
-                "resource_granted",
-                actor=granted_by,
-                summary=f"授权资源 {resource}（{scope}）",
-                risk="high",
-                payload={"ttl_hours": ttl_hours, "grant_id": grant.grant_id},
+        with self.db.transaction(immediate=True):
+            self.db.execute(
+                "INSERT INTO resource_grants (grant_id, resource, scope, issued_at, expires_at, granted_by) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (grant.grant_id, resource, scope, grant.issued_at, grant.expires_at, granted_by),
             )
+            if self.blackbox:
+                self.blackbox.record(
+                    "resource_granted", actor=granted_by,
+                    summary="签发有范围和时限的资源授权", risk="high",
+                    payload={"grant_id": grant.grant_id, "resource": resource,
+                             "scope": scope, "expires_at": grant.expires_at},
+                )
         return grant
 
-    def check(self, resource: str, scope: str = "") -> bool:
-        return any(
-            grant.resource == resource and grant.active()
-            and (not scope or grant.scope == scope or grant.scope == "*")
-            for grant in self.grants.values()
-        )
+    def check(self, grant_id: str, resource: str, scope: str, *, owner: str | None = None) -> bool:
+        return self.db.query_one(
+            "SELECT 1 FROM resource_grants WHERE grant_id = ? AND resource = ? AND scope = ? "
+            "AND expires_at > ? AND revoked_at IS NULL AND used_by IS ?",
+            (grant_id, resource, scope, now_iso(timespec="microseconds"), owner),
+        ) is not None
+
+    def consume(self, grant_id: str, resource: str, scope: str, *, owner: str) -> bool:
+        return self.db.execute(
+            "UPDATE resource_grants SET used_by = ? WHERE grant_id = ? AND resource = ? AND scope = ? "
+            "AND expires_at > ? AND revoked_at IS NULL AND used_by IS NULL",
+            (owner, grant_id, resource, scope, now_iso(timespec="microseconds")),
+        ).rowcount == 1
 
     def revoke(self, grant_id: str) -> None:
-        if grant_id in self.grants:
-            self.grants[grant_id].revoked = True
+        with self.db.transaction(immediate=True):
+            changed = self.db.execute(
+                "UPDATE resource_grants SET revoked_at = ? WHERE grant_id = ? AND revoked_at IS NULL",
+                (now_iso(), grant_id),
+            ).rowcount
+            if changed and self.blackbox:
+                self.blackbox.record(
+                    "resource_grant_revoked", actor="user", summary="撤回资源授权",
+                    risk="medium", payload={"grant_id": grant_id},
+                )
 
 
 class EmergencyManager:
@@ -181,7 +195,7 @@ class ComplianceManager:
 class GuardianInterface:
     def __init__(self, db: Database, blackbox: BlackboxManager) -> None:
         self.safety = SafetyBoundary()
-        self.resources = ResourceAuthorization(blackbox)
+        self.resources = ResourceAuthorization(db, blackbox)
         self.emergency = EmergencyManager(blackbox)
         self.compliance = ComplianceManager(db, blackbox)
         self.blackbox = blackbox
@@ -194,6 +208,6 @@ class GuardianInterface:
             "role": "external_guardian",
             "memory_access": "none",
             "can_take_over_subject": False,
-            "resource_grants": len(self.resources.grants),
+            "resource_grants": self.resources.db.query_one("SELECT COUNT(*) FROM resource_grants")[0],
             "note": "Guardian 只能限制具体执行行为，不能接管主体。",
         }

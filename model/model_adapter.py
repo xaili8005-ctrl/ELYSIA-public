@@ -36,6 +36,7 @@ class ModelResponse:
     sources: list[dict[str, str]] = field(default_factory=list)
     truncated: bool = False
     finish_reason: str | None = None
+    degraded: bool = False
 
 
 class ModelAdapter(ABC):
@@ -105,6 +106,7 @@ class MockModelAdapter(ModelAdapter):
             latency_ms=1,
             fallback=True,
             error=None,
+            degraded=True,
         )
 
 
@@ -139,6 +141,7 @@ class OpenAICompatibleAdapter(ModelAdapter):
         self.web_tools = web_tools
         self.proxy_fallback_direct = proxy_fallback_direct
         self.usage_ledger = usage_ledger
+        self.unrecorded_usage_count = 0
         self.usage_feature = usage_feature
         self.usage_channel = usage_channel
         self.usage_trigger = usage_trigger
@@ -241,6 +244,7 @@ class OpenAICompatibleAdapter(ModelAdapter):
             "profile": profile_name,
         }
         for attempt in range(max_retries + 1):
+            built_response = None
             try:
                 request = urllib.request.Request(
                     endpoint, data=body, headers=headers, method="POST"
@@ -271,7 +275,7 @@ class OpenAICompatibleAdapter(ModelAdapter):
                             raise ModelCallError("结构化分析回复不是 JSON 对象")
                     sources = self._sources_from_message(message)
                     latency = int((time.perf_counter() - started) * 1000)
-                    return ModelResponse(
+                    built_response = ModelResponse(
                         text=text,
                         provider=self.provider,
                         model=payload.get("model") or self.model,
@@ -282,12 +286,16 @@ class OpenAICompatibleAdapter(ModelAdapter):
                         finish_reason=finish_reason,
                     )
             except UsageUnavailable:
-                raise
+                if built_response is None:
+                    raise
+                self.unrecorded_usage_count += 1
+                built_response.error = "模型已回复，但用量账本记录缺失"
+                logger.error("模型回复用量未能落盘 provider=%s model=%s", self.provider, self.model)
             except Exception as exc:
                 last_error = exc
                 if isinstance(exc, urllib.error.HTTPError):
-                    headers = getattr(exc, "headers", None) or {}
-                    content_length = headers.get("Content-Length")
+                    error_headers = getattr(exc, "headers", None) or {}
+                    content_length = error_headers.get("Content-Length")
                     response_bytes = (
                         int(content_length)
                         if isinstance(content_length, str) and content_length.isdigit()
@@ -304,6 +312,8 @@ class OpenAICompatibleAdapter(ModelAdapter):
                 if not self._retryable(exc) or attempt >= max_retries:
                     break
                 time.sleep(min(2 ** attempt * 0.2, 1.0))
+            if built_response is not None:
+                return built_response
         latency = int((time.perf_counter() - started) * 1000)
         if isinstance(last_error, ModelCallError):
             message = str(last_error)

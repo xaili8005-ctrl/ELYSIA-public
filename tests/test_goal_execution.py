@@ -73,12 +73,13 @@ class GoalExecutionHonestyTests(unittest.TestCase):
     def test_paid_goal_authorization_is_persisted_and_rechecked(self) -> None:
         self._register_real_tool()
         step = {"title": "真实步骤", "tool": "test_real_effect", "arguments": {}}
-        goal = self.goals.create_goal(
-            "已授权付费目标", requires_payment=True, user_authorized=True,
-        )
-        self._set_plan(goal["goal_id"], [step])
+        with patch.object(self.goals.planner, "plan", return_value=[step]):
+            goal = self.goals.create_goal(
+                "已授权付费目标", requires_payment=True, user_authorized=True,
+            )
         self.assertTrue(goal["user_authorized"])
         self.assertIsNotNone(goal["authorized_at"])
+        self.assertFalse(self.goals.execute(goal["goal_id"], grant_id="")["executed"])
 
         with patch.object(self.system.action, "execute_plan", wraps=self.system.action.execute_plan) as execute_plan:
             result = self.goals.execute(goal["goal_id"])

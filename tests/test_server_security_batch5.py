@@ -79,6 +79,7 @@ class WebSocketSessionSecurityTests(unittest.TestCase):
         self.server._ws_sessions.clear()
         self.server.heartbeat = None
         http_server = Mock()
+        http_server.server_close.return_value = []
         self.server._http = http_server
 
         with patch.object(self.server.system.group_materials, "stop"):

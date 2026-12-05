@@ -154,12 +154,20 @@ class ToolManager:
         token_id: str | None = None,
         has_user_authorization: bool = False,
         idempotency_key: str | None = None,
+        authorization_check: Callable[[Tool, dict[str, Any]], bool] | None = None,
     ) -> dict[str, Any]:
         tool = self.tools.get(name)
         if not tool:
             return {"ok": False, "error": f"未知工具：{name}"}
+        if authorization_check is not None and not authorization_check(tool, arguments):
+            if self.blackbox:
+                self.blackbox.record(
+                    "action_blocked", actor="action_system",
+                    summary=f"工具 {name} 超出当前授权或授权已失效", risk="high",
+                )
+            return {"ok": False, "error": "资源授权已失效或不覆盖当前操作"}
         allowed, reason, risk = checker.check(
-            action_type="tool_call",
+            action_type=name,
             scope=f"tool:{name}",
             token_id=token_id,
             external=tool.external,
@@ -210,13 +218,14 @@ class TaskExecutor:
         self, step: dict[str, Any], *, token_id: str | None = None,
         has_user_authorization: bool = False,
         idempotency_key: str | None = None,
+        authorization_check: Callable[[Tool, dict[str, Any]], bool] | None = None,
     ) -> dict[str, Any]:
         tool_name = step.get("tool", "note_write")
         arguments = step.get("arguments", {})
         outcome = self.tools.call(
             tool_name, arguments, checker=self.checker, token_id=token_id,
             has_user_authorization=has_user_authorization,
-            idempotency_key=idempotency_key,
+            idempotency_key=idempotency_key, authorization_check=authorization_check,
         )
         return {
             "step": step.get("title", tool_name),
@@ -499,6 +508,7 @@ class ActionManager:
         self, steps: list[dict[str, Any]], *, token_id: str | None = None,
         has_user_authorization: bool = False,
         on_step: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+        authorization_check: Callable[[Tool, dict[str, Any]], bool] | None = None,
     ) -> list[dict[str, Any]]:
         results = []
         for step in steps:
@@ -506,6 +516,7 @@ class ActionManager:
                 step, token_id=token_id,
                 has_user_authorization=has_user_authorization,
                 idempotency_key=step.get("idempotency_key"),
+                authorization_check=authorization_check,
             )
             if on_step:
                 on_step(step, outcome)

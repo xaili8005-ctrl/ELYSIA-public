@@ -84,8 +84,8 @@ class DialogueMemoryContextTests(unittest.TestCase):
 
     def test_correction_acknowledges_storage_failure_without_retracting_old_memory(self):
         original, = self.say("我不吃辣")["memories_written"]
-        # Vector storage runs after the correction inside the same transaction.
-        with patch.object(self.system.memory, "_store_vector", side_effect=sqlite3.OperationalError):
+        # A local write failure still rolls back the correction transaction.
+        with patch.object(self.system.memory, "_write_dialogue_correction", side_effect=sqlite3.OperationalError):
             failed = self.say("刚才说错了，我其实是吃辣的")
         self.assertFalse(failed["memories_written"])
         self.assertIn("未能确认更正已保存", failed["reply"])

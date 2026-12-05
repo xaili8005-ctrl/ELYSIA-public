@@ -1,8 +1,10 @@
 """Unit tests for Phase 4 group long-term memory preparation (4A-4D)."""
 from __future__ import annotations
 
+import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -60,6 +62,24 @@ class Phase4GroupMemoryTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.db.close()
         self.temp.cleanup()
+
+    def test_group_entry_failure_rolls_back_source_memory(self):
+        execute = self.db.execute
+
+        def fail_entry(statement, *args, **kwargs):
+            if "INSERT INTO qq_group_memory_entries" in statement:
+                raise sqlite3.IntegrityError("synthetic entry failure")
+            return execute(statement, *args, **kwargs)
+
+        with patch.object(self.db, "execute", side_effect=fail_entry):
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "synthetic entry failure"):
+                self.store.ingest_candidate(
+                    raw_group_id=900001, raw_user_id=10001, display_name="测试",
+                    text="我喜欢吃辣",
+                )
+        self.assertIsNone(self.db.query_one("SELECT 1 FROM memories"))
+        self.assertIsNone(self.db.query_one("SELECT 1 FROM qq_group_memory_entries"))
+        self.assertIsNone(self.db.query_one("SELECT 1 FROM memory_reviews"))
 
     def test_4a_classification_guards_negation_hypothesis_reported_joke_and_emotion(self) -> None:
         neg = classify_group_utterance("我不喜欢香菜")
@@ -190,6 +210,28 @@ class Phase4GroupMemoryTests(unittest.TestCase):
         deleted_row = self.memory.get(to_retract["memory_id"], include_deleted=True)
         self.assertEqual(deleted_row.lifecycle, "DELETED")
         self.assertEqual(deleted_row.content, "")
+
+    def test_retrieve_repairs_deleted_group_memory_and_keep_other_expirations(self) -> None:
+        group_id, member_id = 900001, 10001
+        first = self.store.ingest_candidate(
+            raw_group_id=group_id, raw_user_id=member_id, display_name="测试",
+            text="我喜欢吃辣",
+        )
+        second = self.store.ingest_candidate(
+            raw_group_id=group_id, raw_user_id=member_id, display_name="测试",
+            text="我习惯早起晨跑",
+        )
+        backup = self.backups.create("before_group_delete")
+        self.memory.delete(first["memory_id"], reason="test", authorized_by="elysia")
+        self.now += timedelta(days=400)
+        self.assertEqual(self.store.retrieve(raw_group_id=group_id, raw_user_id=member_id, query="吃辣"), [])
+        lookup = "SELECT status FROM qq_group_memory_entries WHERE memory_id=?"
+        self.assertEqual(self.db.query_one(lookup, (first["memory_id"],))[0], "RETRACTED")
+        self.assertEqual(self.db.query_one(lookup, (second["memory_id"],))[0], "EXPIRED")
+        self.assertIsNone(self.backups.after_restore)
+        self.backups.restore(backup)
+        self.assertEqual(self.db.query_one(lookup, (first["memory_id"],))[0], "RETRACTED")
+        self.assertEqual(self.store.retrieve(raw_group_id=group_id, raw_user_id=member_id, query="吃辣"), [])
 
     def test_4b_no_false_recall_from_time_words_or_wrapper_boilerplate(self) -> None:
         self.store.ingest_candidate(

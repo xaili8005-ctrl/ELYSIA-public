@@ -198,14 +198,16 @@ class _QuietThreadingHTTPServer(ThreadingHTTPServer):
             return
         super().handle_error(request, client_address)
 
-    def server_close(self, timeout: float = HTTP_SHUTDOWN_TIMEOUT_SECONDS) -> None:
+    def server_close(self, timeout: float = HTTP_SHUTDOWN_TIMEOUT_SECONDS) -> list[threading.Thread]:
         self.socket.close()
         threads = vars(self).get("_threads")
         if threads is None:
-            return
+            return []
         deadline = time.monotonic() + max(0.0, timeout)
-        for thread in threads.pop_all():
+        pending = threads.pop_all()
+        for thread in pending:
             thread.join(max(0.0, deadline - time.monotonic()))
+        return [thread for thread in pending if thread.is_alive()]
 
 
 class _QuietThreadingHTTPServerV6(_QuietThreadingHTTPServer):
@@ -228,7 +230,10 @@ class ElysiaHTTPServer:
                           else os.environ.get("DH_API_TOKEN", "")) or ""
         if not self._is_loopback_host(host) and not self.api_token:
             raise ValueError("非回环监听必须配置 DH_API_TOKEN")
-        self._http: ThreadingHTTPServer | None = None
+        self._http: _QuietThreadingHTTPServer | None = None
+        self._shutdown_lock = threading.Lock()
+        self._shutdown_started = False
+        self._shutdown_complete = threading.Event()
         self._ws_sessions: dict[BaseHTTPRequestHandler, str] = {}
         self._ws_sessions_lock = threading.Lock()
         self.system.conversation.on_resumed_reply = self._send_resumed_reply
@@ -283,9 +288,12 @@ class ElysiaHTTPServer:
                 "api_client", [hit.memory.id], purpose="接口记忆检索",
             )
             for item in approved["items"]:
+                if approved["granted_level"] == "A1":
+                    results.append({**item, "granted_level": "A1"})
+                    continue
                 results.append({
                     "id": item["id"],
-                    **({"content": item["content"]} if "content" in item else {"summary": item["summary"]}),
+                    "content": item["content"],
                     "source_type": item["source_type"],
                     "confidence": hit.memory.confidence,
                     "score": round(hit.score, 4),
@@ -1594,7 +1602,12 @@ class ElysiaHTTPServer:
                         data = self._read_json_body(16384)
                         if outer.shutdown_token and data.get("token") == outer.shutdown_token:
                             code, payload = 200, {"ok": True, "note": "正在停止"}
-                            threading.Thread(target=outer.stop, daemon=True).start()
+                            self.close_connection = True
+                            try:
+                                self._send(code, payload)
+                            finally:
+                                threading.Thread(target=outer.close, name="elysia-http-shutdown").start()
+                            return
                         else:
                             code, payload = 403, {"error": "shutdown 未启用或 token 错误"}
                     else:
@@ -1665,15 +1678,35 @@ class ElysiaHTTPServer:
             print(f"[heartbeat] 心跳已启动（每 {self.heartbeat.tick_seconds:g} 秒一拍）："
                   + "、".join(jobs))
         if blocking:
-            self._http.serve_forever()
+            try:
+                self._http.serve_forever()
+            finally:
+                # BaseServer.shutdown() requires a serve loop running on another thread.
+                self._close(serving=False)
 
     def stop(self) -> None:
+        self.close()
+
+    def serve_forever(self) -> None:
+        if self._http is None:
+            self.start(blocking=True)
+        else:
+            self._shutdown_complete.wait()
+
+    def close(self) -> None:
+        self._close(serving=True)
+
+    def _close(self, *, serving: bool) -> None:
+        with self._shutdown_lock:
+            if self._shutdown_started:
+                return
+            self._shutdown_started = True
+
         deadline = time.monotonic() + HTTP_SHUTDOWN_TIMEOUT_SECONDS
-        self.system.group_materials.stop()
-        if self.heartbeat is not None:
-            self.heartbeat.stop(timeout=max(0.0, deadline - time.monotonic()))
+        pending = []
         if self._http is not None:
-            self._http.shutdown()
+            if serving:
+                self._http.shutdown()
             with self._ws_connections_lock:
                 handlers = set(self._ws_connections)
             with self._ws_sessions_lock:
@@ -1684,26 +1717,43 @@ class ElysiaHTTPServer:
                     handler.connection.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
-            self._http.server_close(
+            pending = self._http.server_close(
                 timeout=max(0.0, deadline - time.monotonic())
             )
 
-    def serve_forever(self) -> None:
-        if self._http is None:
-            self.start()
+        heartbeat_pending = False
+        if self.heartbeat is not None:
+            try:
+                self.heartbeat.stop(timeout=max(0.0, deadline - time.monotonic()))
+            except TimeoutError:
+                heartbeat_pending = True
+                logging.getLogger(__name__).warning("心跳仍在运行，将在退出后关闭共享资源")
+
+        if pending or heartbeat_pending:
+            threading.Thread(
+                target=self._finish_shutdown, args=(pending, heartbeat_pending),
+                name="elysia-http-cleanup", daemon=False,
+            ).start()
+        else:
+            self._finish_shutdown(pending, heartbeat_pending)
+
+    def _finish_shutdown(self, pending: list[threading.Thread], heartbeat_pending: bool) -> None:
         try:
-            self._http.serve_forever()
-        finally:
-            self.system.group_materials.stop()
-            if self.heartbeat is not None:
-                self.heartbeat.stop()
+            if heartbeat_pending:
+                while True:
+                    try:
+                        self.heartbeat.stop(timeout=10.0)
+                        break
+                    except TimeoutError:
+                        continue
+            for thread in pending:
+                thread.join()
             if self._owns_system:
                 self.system.shutdown()
-
-    def close(self) -> None:
-        self.stop()
-        if self._owns_system:
-            self.system.shutdown()
+            else:
+                self.system.group_materials.stop()
+        finally:
+            self._shutdown_complete.set()
 
 
 def main() -> None:

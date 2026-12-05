@@ -305,6 +305,12 @@ def classify_group_utterance(
     )
 
 
+def ensure_group_memory_schema(connection) -> None:
+    for statement in GROUP_MEMORY_SCHEMA.strip().split(";"):
+        if statement.strip():
+            connection.execute(statement)
+
+
 class GroupMemoryStore:
     """Isolated Phase 4 group memory store & scope-first retriever."""
 
@@ -340,11 +346,8 @@ class GroupMemoryStore:
         self._ensure_schema()
 
     def _ensure_schema(self) -> None:
-        with self.db.transaction():
-            for statement in GROUP_MEMORY_SCHEMA.strip().split(";"):
-                stmt = statement.strip()
-                if stmt:
-                    self.db.execute(stmt)
+        with self.db.transaction() as connection:
+            ensure_group_memory_schema(connection)
 
     @staticmethod
     def _iso(dt: datetime) -> str:
@@ -493,31 +496,31 @@ class GroupMemoryStore:
             f"gmem_disclosure:{decision.disclosure_scope}",
             f"gmem_polarity:{decision.polarity}",
         ]
-        memory = self.memory.write(MemoryCandidate(
-            content=statement,
-            mem_type=MemoryType.USER.value if decision.semantic_type == "STABLE_PREFERENCE" else MemoryType.EPISODIC.value,
-            source_type=SourceType.USER_PROVIDED.value,
-            summary=summary,
-            source_ref=f"qq_group:{group_key}:{member_key}",
-            confidence=0.55,
-            importance=0.70 if decision.semantic_type == "EXPLICIT_COMMITMENT" else 0.65,
-            context_score=0.60,
-            stability=0.75 if decision.semantic_type == "STABLE_PREFERENCE" else 0.55,
-            personal=0.30,
-            emotion=0.0,
-            quality=0.65,
-            protection_level=ProtectionLevel.NORMAL.value,
-            privacy_level="sensitive",
-            tags=scope_tags,
-            evidence=[f"group:{group_key}"],
-        ))
-        # 对齐记忆创建时间与当前时钟（支持跨日时间模拟评测）
-        self.db.execute(
-            "UPDATE memories SET created_at = ?, updated_at = ? WHERE id = ?",
-            (now_str, now_str, memory.id),
-        )
         entry_id = new_id("gme")
         with self.db.transaction(immediate=True):
+            memory = self.memory.write(MemoryCandidate(
+                content=statement,
+                mem_type=MemoryType.USER.value if decision.semantic_type == "STABLE_PREFERENCE" else MemoryType.EPISODIC.value,
+                source_type=SourceType.USER_PROVIDED.value,
+                summary=summary,
+                source_ref=f"qq_group:{group_key}:{member_key}",
+                confidence=0.55,
+                importance=0.70 if decision.semantic_type == "EXPLICIT_COMMITMENT" else 0.65,
+                context_score=0.60,
+                stability=0.75 if decision.semantic_type == "STABLE_PREFERENCE" else 0.55,
+                personal=0.30,
+                emotion=0.0,
+                quality=0.65,
+                protection_level=ProtectionLevel.NORMAL.value,
+                privacy_level="sensitive",
+                tags=scope_tags,
+                evidence=[f"group:{group_key}"],
+            ))
+            # 对齐记忆创建时间与当前时钟（支持跨日时间模拟评测）
+            self.db.execute(
+                "UPDATE memories SET created_at = ?, updated_at = ? WHERE id = ?",
+                (now_str, now_str, memory.id),
+            )
             self.db.execute(
                 """
                 INSERT INTO qq_group_memory_entries
@@ -783,6 +786,12 @@ class GroupMemoryStore:
         expired_commitments = 0
         expired_validity = 0
         with self.db.transaction(immediate=True):
+            retracted = self.db.execute(
+                "UPDATE qq_group_memory_entries SET status = 'RETRACTED', updated_at = ? "
+                "WHERE status = 'ACTIVE' AND memory_id IS NOT NULL AND NOT EXISTS ("
+                "SELECT 1 FROM memories WHERE id = qq_group_memory_entries.memory_id AND lifecycle <> 'DELETED')",
+                (now_str,),
+            ).rowcount
             expired_pending = self.db.execute(
                 "UPDATE qq_group_memory_entries SET status = 'EXPIRED', updated_at = ? "
                 "WHERE status = 'PENDING_CONFIRMATION' AND valid_until IS NOT NULL AND valid_until <= ?",
@@ -817,7 +826,7 @@ class GroupMemoryStore:
                 if item["memory_id"]:
                     self.memory.archive(item["memory_id"], reason="群记忆超过有效期")
                 expired_validity += 1
-        if expired_pending or expired_commitments or expired_validity:
+        if retracted or expired_pending or expired_commitments or expired_validity:
             self._invalidate_caches()
         return {
             "expired_pending": expired_pending,

@@ -12,6 +12,7 @@ from contextlib import closing
 from pathlib import Path
 
 from core.utils import now, new_id
+from memory.group_memory import ensure_group_memory_schema
 from storage.database import Database, migrate_schema
 
 
@@ -121,7 +122,7 @@ class BackupManager:
             connection.execute(statement, [row[column] for column in columns])
 
     @classmethod
-    def _purge_group_memory(cls, connection: sqlite3.Connection, memory_id: str) -> None:
+    def _purge_deleted_memory(cls, connection: sqlite3.Connection, memory_id: str) -> None:
         for table in (
             "memory_relations", "memory_reviews", "memory_revisions",
             "dream_source_links", "memory_vectors",
@@ -148,10 +149,17 @@ class BackupManager:
         if cls._table_exists(connection, "memory_conflicts"):
             connection.execute(
                 "UPDATE memory_conflicts SET status = 'RESOLVED', resolved_at = ?, "
-                "resolution = '群学习撤销墓碑回放', resolved_by = 'backup_restore' "
+                "resolution = '记忆删除墓碑回放', resolved_by = 'backup_restore' "
                 "WHERE status IN ('PENDING', 'CONFIRMED') "
                 "AND (source_memory_id = ? OR target_memory_id = ?)",
                 (now().isoformat(), memory_id, memory_id),
+            )
+
+        if cls._table_exists(connection, "qq_group_memory_entries"):
+            connection.execute(
+                "UPDATE qq_group_memory_entries SET status = 'RETRACTED', updated_at = ? "
+                "WHERE memory_id = ? AND status <> 'RETRACTED'",
+                (now().isoformat(), memory_id),
             )
 
     @classmethod
@@ -229,6 +237,17 @@ class BackupManager:
                 tombstones = self._rows(
                     self.db._conn, "qq_group_material_tombstones"
                 )
+                personal_tombstones = self._rows(self.db._conn, "memory_tombstones")
+                revocations = {row["consent_id"]: row for row in self._rows(
+                    self.db._conn, "memory_consent_revocations"
+                )}
+                for row in self._rows(self.db._conn, "memory_permissions", "revoked = 1"):
+                    consent_id = row["consent_id"]
+                    revocations.setdefault(consent_id, {
+                        "consent_id": consent_id,
+                        "revoked_at": row["revoked_at"] or row["issued_at"],
+                        "actor": None,
+                    })
                 by_id = {row["material_id"]: row for row in tombstones}
                 for row in terminal_rows:
                     row["input_text"] = None
@@ -254,8 +273,15 @@ class BackupManager:
                     migrate_schema(target, str(temporary))
                     self._prepare_connection(target)
                     with target:
+                        if (self._table_exists(self.db._conn, "qq_group_memory_entries")
+                                or self._table_exists(target, "qq_group_memory_entries")):
+                            ensure_group_memory_schema(self.db._conn)
+                            ensure_group_memory_schema(target)
                         self._backfill_group_safety(target)
                         self._sanitize(target)
+                        # A restore must not revive an expired, revoked, or spent execution grant.
+                        target.execute("DELETE FROM resource_grants")
+                        target.execute("UPDATE goals SET execution_grant_id = NULL WHERE execution_grant_id IS NOT NULL")
                         self._replace_rows(target, "qq_group_policies", policies)
                         target.execute("DELETE FROM qq_group_policy_watermarks")
                         self._replace_rows(
@@ -271,11 +297,26 @@ class BackupManager:
                             )
                         self._replace_rows(target, "qq_group_materials", terminal_rows)
                         self._apply_policy_watermarks(target, watermarks)
-                        memory_ids = {
-                            row["memory_id"] for row in tombstones if row["memory_id"]
-                        }
+                        self._replace_rows(target, "memory_tombstones", personal_tombstones)
+                        target.executemany(
+                            "INSERT INTO memory_consent_revocations (consent_id, revoked_at, actor) "
+                            "VALUES (:consent_id, :revoked_at, :actor) "
+                            "ON CONFLICT(consent_id) DO UPDATE SET revoked_at = excluded.revoked_at, "
+                            "actor = excluded.actor WHERE excluded.revoked_at > memory_consent_revocations.revoked_at",
+                            revocations.values(),
+                        )
+                        target.execute(
+                            "UPDATE memory_permissions SET revoked = 1, revoked_at = MAX("
+                            "COALESCE(revoked_at, ''), (SELECT revoked_at FROM memory_consent_revocations "
+                            "WHERE consent_id = memory_permissions.consent_id)) "
+                            "WHERE consent_id IN (SELECT consent_id FROM memory_consent_revocations)"
+                        )
+                        memory_ids = {row["memory_id"] for row in self._rows(
+                            target, "qq_group_material_tombstones", "memory_id IS NOT NULL"
+                        )}
+                        memory_ids.update(row["memory_id"] for row in self._rows(target, "memory_tombstones"))
                         for memory_id in memory_ids:
-                            self._purge_group_memory(target, memory_id)
+                            self._purge_deleted_memory(target, memory_id)
                     target.execute("VACUUM")
                     if target.execute("PRAGMA foreign_key_check").fetchall():
                         raise sqlite3.IntegrityError("恢复回放后外键校验失败")

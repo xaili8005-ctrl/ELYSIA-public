@@ -31,6 +31,58 @@ class BackupRestoreSecurityTests(unittest.TestCase):
             summary=content,
         )).id
 
+    def test_deleted_memory_survives_repeated_older_restores(self) -> None:
+        old = self.backups.create("before_memory")
+        memory_id = self._seed("synthetic personal memory")
+        with_memory = self.backups.create("with_memory")
+        self.assertTrue(self.system.elysia.decide_memory_deletion(memory_id, "full_delete")["deleted"])
+        self.backups.restore(old)
+        self.backups.restore(with_memory)
+        deleted = self.system.memory.get(memory_id, include_deleted=True)
+        self.assertEqual((deleted.lifecycle, deleted.content, deleted.summary), ("DELETED", "", ""))
+        for table in ("memory_reviews", "memory_revisions", "memory_vectors"):
+            self.assertIsNone(self.db.query_one(f"SELECT 1 FROM {table} WHERE memory_id=?", (memory_id,)))
+
+    def test_revoked_consent_survives_repeated_older_restores(self) -> None:
+        memory_id = self._seed("synthetic consent fixture")
+        old = self.backups.create("before_consent")
+        granted = self.system.elysia.request_memory_access(
+            "user", [memory_id], requester_kind="user", requested_level="A2"
+        )
+        consent_id = granted["consent_id"]
+        self.assertTrue(self.system.msm.validate_consent(consent_id, memory_id)[0])
+        with_consent = self.backups.create("with_consent")
+        self.system.msm.revoke_consent(consent_id)
+        self.backups.restore(old)
+        self.backups.restore(with_consent)
+        self.assertFalse(self.system.msm.validate_consent(consent_id, memory_id)[0])
+        row = self.db.query_one("SELECT revoked FROM memory_permissions WHERE consent_id=?", (consent_id,))
+        self.assertEqual(row["revoked"], 1)
+
+    def test_migration_backfills_legacy_deleted_and_revoked_rows(self) -> None:
+        memory_id = self._seed("synthetic legacy fixture")
+        grant = self.system.elysia.request_memory_access(
+            "user", [memory_id], requester_kind="user", requested_level="A2"
+        )
+        consent_id = grant["consent_id"]
+        self.system.msm.revoke_consent(consent_id)
+        self.system.elysia.decide_memory_deletion(memory_id, "full_delete")
+        for table in ("memory_tombstones", "memory_consent_revocations"):
+            self.db.execute(f"DROP TABLE {table}")
+        self.db.init_schema()
+        self.db.init_schema()
+        self.assertEqual(self.db.query_one("SELECT memory_id FROM memory_tombstones")[0], memory_id)
+        self.assertEqual(self.db.query_one("SELECT consent_id FROM memory_consent_revocations")[0], consent_id)
+
+    def test_restore_before_optional_group_schema(self):
+        from memory.group_memory import ensure_group_memory_schema
+
+        backup = self.backups.create("before_group_schema")
+        with self.db.transaction() as connection:
+            ensure_group_memory_schema(connection)
+        self.backups.restore(backup)
+        self.assertEqual(self.db.query_one("SELECT COUNT(*) FROM qq_group_memory_entries")[0], 0)
+
     def _snapshot(self) -> list[tuple]:
         rows = self.db.query(
             "SELECT id, content, lifecycle FROM memories ORDER BY id"

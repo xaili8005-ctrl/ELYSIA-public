@@ -13,6 +13,7 @@ from language.chat_recall import (
 from language.context import ConversationContextProvider
 from language.contracts import TurnContext, TurnRequest, LanguageAnalysis, LanguageClaim
 from language.rules import RulesLanguageAnalyzer
+from language.turn_trace import guard_grounding
 
 
 class ChatRecallTests(unittest.TestCase):
@@ -55,6 +56,29 @@ class ChatRecallTests(unittest.TestCase):
                 self.assertFalse(is_time_recall(text))
                 self.assertFalse(is_transcript_recall(text))
                 self.assertFalse(is_recall_question(text))
+
+    def test_grounding_preserves_non_transcript_negatives(self):
+        examples = (
+            ("查询失败该怎么排查？", "数据库里没有这条记录，建议先检查索引。"),
+            ("你看见图片了吗？", "他发来的图片消息我没有收到。"),
+            ("这个假说成立吗？", "目前没有证据支持这个假说。"),
+            ("日志怎么排查？", "因为检索索引没有更新，日志暂时查不到。"),
+        )
+        for query, reply in examples:
+            with self.subTest(reply=reply):
+                trace = {}
+                self.assertEqual(guard_grounding(reply, query, (), trace=trace), reply)
+                self.assertEqual(trace, {})
+
+    def test_grounding_trace_contains_only_reason_code(self):
+        quote = {"status": "found", "sender": "assistant", "text": "合成的引用"}
+        for reply, reason in (("那条记录找不到", "record"), ("没有任何依据", "cause")):
+            with self.subTest(reason=reason):
+                trace = {}
+                guarded = guard_grounding(reply, "这里", (), quote, trace=trace)
+                self.assertIn("合成的引用", guarded)
+                self.assertNotIn(reply, guarded)
+                self.assertEqual(trace, {"guard_grounding_reason": reason})
 
     def test_explicit_memory_command_is_not_suppressed_by_recall_suffix(self):
         text = '请记住我不吃辣，你记得吗'

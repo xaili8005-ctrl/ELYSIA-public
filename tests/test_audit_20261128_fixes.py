@@ -15,11 +15,27 @@ class AuditFixTests(unittest.TestCase):
         server = ElysiaHTTPServer.__new__(ElysiaHTTPServer)
         server.system = Mock()
         server._owns_system = True
+        server._http = None
+        server._shutdown_lock = threading.Lock()
+        server._shutdown_started = False
+        server._shutdown_complete = threading.Event()
         server.heartbeat = Mock()
-        server.heartbeat.stop.side_effect = TimeoutError('busy')
-        with self.assertRaises(TimeoutError):
+        release = threading.Event()
+        stop_attempts = iter((False, True))
+
+        def stop(timeout):
+            if not next(stop_attempts):
+                raise TimeoutError("busy")
+            release.wait()
+
+        server.heartbeat.stop.side_effect = stop
+        try:
             server.close()
-        server.system.shutdown.assert_not_called()
+            server.system.shutdown.assert_not_called()
+        finally:
+            release.set()
+        self.assertTrue(server._shutdown_complete.wait(2))
+        server.system.shutdown.assert_called_once()
 
     def test_invalid_client_frames_rejected(self):
         for frame in (b'\x81\x02{}', b'\x09\x80', b'\xc1\x80', b'\x89\xfe'):

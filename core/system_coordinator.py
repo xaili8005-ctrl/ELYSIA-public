@@ -139,7 +139,7 @@ class SystemCoordinator:
         )
         self.action.proactive.window = self.settings.proactive_window
         self.action.proactive.allowed_kinds = self.settings.proactive_kinds
-        self.goals = GoalManager(self.db, self.memory, self.action)
+        self.goals = GoalManager(self.db, self.memory, self.action, judgment=self.judgment)
         self.ais = AISManager(
             self.db, self.subject, self.personality, self.memory,
             self.permissions, self.blackbox, self.settings.subject_id,

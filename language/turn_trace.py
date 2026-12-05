@@ -15,7 +15,11 @@ def empty_trace(quote=None):
             "candidate_count": 0, "would_filter_at_0_18": 0}
 
 
-_RECORD = re.compile(r"聊天(?:记录|库)?|会话|消息|记录|原话|那条|这条|那句|这句|聊过|说过话")
+_CHAT_RECORD_REF = re.compile(
+    r"(?:群聊|聊天)(?:的)?(?:记录|库|历史|原话|原文)|会话(?:记录|历史)|"
+    r"(?:刚才|之前|上次|那天|那段|当时)(?:的)?(?:消息|原话|聊天|对话)|"
+    r"(?:我|你)(?:当时|刚才|之前)?说的(?:话|原话)|聊过|说过话"
+)
 _NEGATIVE_VERDICT = re.compile(
     r"没有|不存在|缺失|不在|已丢|没(?:聊|查|说|留|看|找|存|法)|"
     r"未(?:查|存|留|见|匹配)|无(?:法|从|可|记录)|不能(?:查|看|确认|核实)|不(?:能|可)见|"
@@ -26,7 +30,14 @@ _LACK_OF_PROOF = re.compile(
     rf"(?:没(?:有)?|毫无|并无|全无|缺(?:少|乏)|不具备)(?:任何|一点|丝毫|一丁点儿?)?(?:的)?(?:{_PROOF})"
     rf"|(?:{_PROOF})(?:一概)?(?:全无|完全没有|不存在)"
 )
-_SELF = re.compile(r"我|自己|刚才那段|那句(?:话)?|这句(?:话)?")
+_SELF_REPLY = re.compile(
+    r"(?:我|自己)(?:刚才|之前|当时|上次|前面)?(?:的)?(?:回答|回复|说法|那段|那句|接话|说的)|"
+    r"(?:刚才|之前|当时)(?:那段|那句|的回答|的回复)"
+)
+_REPLY_REPAIR_REQUEST = re.compile(
+    r"(?:你|您)(?:刚才|之前|当时|前面)?(?:怎么|为什么|为何)(?:会|要|又)?"
+    r"(?:这样|那样|这么)?(?:接到|接话|接错|接成|回答|回复|说)"
+)
 _ORIGIN = re.compile(r"凭空|随口|擅自|胡乱|瞎|捏造|虚构|杜撰|幻觉")
 _ORIGIN_ACTION = re.compile(r"编(?:的|造|出|了)?|说|加|安|添|讲|推|猜|写|设|补|接")
 _DIAGNOSIS = re.compile(r"记错|误记|搞混|弄混|猜错|幻觉|捏造|杜撰|胡编|乱编|编造|虚构")
@@ -43,16 +54,20 @@ _SAFE_REPLY = "刚才那段接得不对。你告诉我想从哪一句接着，�
 _CLAUSES = re.compile(r"[。！？!？；;\n]+")
 
 
-def _requires_evidence(reply, record_context):
+def _requires_evidence(reply, record_context, *, reply_context=False):
     """Identify a verdict by its subject, predicate and asserted relationship."""
     for clause in _CLAUSES.split(reply):
-        if (_RECORD.search(clause) or record_context) and _NEGATIVE_VERDICT.search(clause):
+        lack_of_proof = _LACK_OF_PROOF.search(clause)
+        record_verdict = _CHAT_RECORD_REF.search(clause) or (record_context and not lack_of_proof)
+        if record_verdict and _NEGATIVE_VERDICT.search(clause):
             return "record"
-        if _LACK_OF_PROOF.search(clause):
+        if not (reply_context or _SELF_REPLY.search(clause)):
+            continue
+        if lack_of_proof:
             return "cause"
         if _asserts_any(_ORIGIN, clause) and _ORIGIN_ACTION.search(clause):
             return "cause"
-        if _asserts_any(_DIAGNOSIS, clause) and (_SELF.search(clause) or record_context):
+        if _asserts_any(_DIAGNOSIS, clause):
             return "cause"
         if _CAUSE.search(clause) and _MECHANISM.search(clause) and _FAULT.search(clause):
             return "cause"
@@ -74,15 +89,28 @@ def _verified_reply(quote, subject):
     return verified + unknown
 
 
-def guard_grounding(reply, user_text, history, quote=None):
+def guard_grounding(reply, user_text, history, quote=None, *, trace=None):
     # Queries with a verified answer use the local factual renderer before reaching
     # this guard. Quote presence alone cannot support an absence or a diagnosis.
     from language.chat_recall import is_recall_question
+    from language.quoted_message import is_short_reference
 
-    quoted_recall = bool(quote and quote.get("status") == "found" and quote.get("sender") == "user"
-                         and is_recall_question(quote["text"]))
-    claim = _requires_evidence(reply, is_recall_question(user_text) or quoted_recall)
+    quoted_recall = False
+    if quote and quote.get("status") == "found":
+        if quote.get("sender") == "user":
+            quoted_recall = is_recall_question(quote["text"])
+        elif quote.get("sender") == "assistant":
+            quoted_recall = is_short_reference(user_text)
+    record_context = is_recall_question(user_text) or quoted_recall
+    reply_context = record_context or bool(
+        _REPLY_REPAIR_REQUEST.search(user_text) and any(item.role == "assistant" for item in history)
+    )
+    claim = _requires_evidence(
+        reply, record_context, reply_context=reply_context,
+    )
     if claim:
+        if trace is not None:
+            trace["guard_grounding_reason"] = claim
         return _verified_reply(quote, claim)
     users = [user_text, *(item.content for item in history if item.role == "user")]
     assistants = [item.content for item in history if item.role == "assistant"]
@@ -94,5 +122,7 @@ def guard_grounding(reply, user_text, history, quote=None):
         titles = {title for text in assistants for title in _TITLE.findall(text) if title in sentence}
         if any(any(title in text for text in assistants) and not any(title in text for text in users)
                for title in titles):
+            if trace is not None:
+                trace["guard_grounding_reason"] = "misattribution"
             return _SAFE_REPLY
     return reply

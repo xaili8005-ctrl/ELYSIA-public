@@ -219,6 +219,11 @@ class RetrievedMemory:
     reasons: list[str] = field(default_factory=list)
 
     def as_context(self) -> dict[str, Any]:
+        if self.memory.privacy_level == "D3":
+            return {
+                "id": self.memory.id, "summary": "存在一段私人梦境",
+                "source_type": self.memory.source_type, "protected": True,
+            }
         return {
             "id": self.memory.id,
             "summary": self.memory.preview(160),

@@ -82,8 +82,12 @@ class SafetyRepairTests(unittest.TestCase):
             with self.subTest(response=response):
                 results = {item["id"]: item for item in response["results"]}
                 self.assertNotIn(core.id, results)
-                self.assertNotIn("content", results[protected.id])
-                self.assertNotIn(protected.content, results[protected.id]["summary"])
+                self.assertEqual(results[protected.id], {
+                    "id": protected.id,
+                    "type": "user",
+                    "summary": "存在一条用户记忆",
+                    "granted_level": "A1",
+                })
                 self.assertEqual(results[public.id]["content"], public.content)
         with patch.object(self.system.blackbox, "record", return_value=None):
             self.assertFalse(api.handle_memories("银杏林")[1]["results"])

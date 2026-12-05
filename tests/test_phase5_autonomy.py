@@ -153,6 +153,45 @@ class Phase5AutonomyTests(unittest.TestCase):
         self.assertEqual(budget["committed_tokens"], 800)
         self.assertAlmostEqual(budget["committed_cost_cny"], 0.012, places=6)
 
+    def test_interrupted_user_task_can_be_explicitly_resubmitted_after_restart(self) -> None:
+        calls = []
+        submission = {
+            "kind": "user_task", "trigger_reason": "test explicit task",
+            "source_event": "before_restart_user",
+            "handler": lambda _token: calls.append("ran") or TaskExecutionResult(),
+        }
+        created = self.scheduler.submit_task(**submission)
+        recovered = UnifiedAutonomousScheduler(self.db, self.bus, clock=lambda: self.now)
+        self.assertEqual(recovered.recover_from_restart()["settled_unexecuted_user_tasks"], 1)
+        self.assertIsNone(recovered.step())
+        recovered.emergency_stop()
+        self.assertEqual(recovered.submit_task(**submission)["reason"], "scheduler_paused")
+        recovered.resume()
+
+        retried = recovered.submit_task(**submission)
+        self.assertTrue(retried["accepted"])
+        self.assertEqual(retried["task_id"], created["task_id"])
+        self.assertTrue(recovered.submit_task(**submission)["deduplicated"])
+        self.assertEqual(recovered.step()["status"], "COMPLETED")
+        self.assertTrue(recovered.submit_task(**submission)["deduplicated"])
+        self.assertEqual(calls, ["ran"])
+
+    def test_restart_does_not_allow_replaying_inflight_user_task(self) -> None:
+        submission = {
+            "kind": "user_task", "trigger_reason": "test in-flight user",
+            "source_event": "before_restart_inflight",
+            "handler": lambda _token: self.fail("in-flight task must not replay"),
+        }
+        task = self.scheduler.submit_task(**submission)
+        self.db.execute(
+            "UPDATE autonomous_tasks SET status='RUNNING', started_at=? WHERE task_id=?",
+            (self.now.isoformat(), task["task_id"]),
+        )
+        recovered = UnifiedAutonomousScheduler(self.db, self.bus, clock=lambda: self.now)
+        self.assertEqual(recovered.recover_from_restart()["interrupted_inflight"], 1)
+        self.assertTrue(recovered.submit_task(**submission)["deduplicated"])
+        self.assertIsNone(recovered.step())
+
     def test_5a_restart_recovery_never_resends_stale_proactive_and_failure_keeps_passive(self) -> None:
         self.scheduler.submit_task(
             kind="proactive_chat",

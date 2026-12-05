@@ -85,7 +85,8 @@ class DreamRecordStore:
             """,
             (
                 dream.dream_id, dream.session_id, encrypted,
-                dream.summary[:200], dream.privacy_level, dream.nature,
+                "存在一段私人梦境" if dream.privacy_level == "D3" else dream.summary[:200],
+                dream.privacy_level, dream.nature,
                 json_dumps(dream.source_tags), dream.created_at,
             ),
         )
@@ -106,7 +107,11 @@ class DreamRecordStore:
                 content = self.cipher.decrypt(content)
             except Exception:
                 return {"dream_id": dream_id, "error": "梦境解密失败"}
-        return json_loads(content, {})
+        data = json_loads(content)
+        if not isinstance(data, dict):
+            return {"dream_id": dream_id, "error": "梦境格式无效"}
+        data["privacy_level"] = row["privacy_level"]
+        return data
 
     def list(self, limit: int = 20) -> list[dict[str, Any]]:
         rows = self.db.query(
@@ -157,6 +162,7 @@ class DreamEcho:
         return echo_id
 
     def decay_all(self, elapsed_hours: float) -> list[dict[str, Any]]:
+        elapsed_hours = max(0.0, float(elapsed_hours))
         rows = self.db.query(
             "SELECT * FROM dream_echo_sessions WHERE status = 'ACTIVE'"
         )

@@ -108,7 +108,7 @@ class RecoveryVerifier:
     def verify(self) -> dict[str, Any]:
         report = self.ais.verify(record=False)
         chain = self.blackbox.verify_integrity()
-        ok = report["ok"] and chain["ok"]
+        ok = report["baseline"] is not None and report["ok"] and chain["ok"]
         return {
             "ok": ok,
             "integrity": report,
@@ -177,7 +177,24 @@ class AISManager:
 
     def confirm_after_change(self, reason: str) -> str:
         """受控变化（正常记忆写入/已确认人格变化）后更新可信基线。"""
-        hashes = self._hashes()
+        return self._confirm_hashes(self._hashes(), reason)
+
+    def decay_memory(self) -> dict[str, Any]:
+        with self.db.transaction(immediate=True):
+            baseline = self.latest_baseline()
+            before = self._hashes()
+            if baseline is None or any(baseline[field] != value for field, value in before.items()):
+                return {"transitions": {}, "auto_deleted": 0, "skipped": "integrity_mismatch"}
+
+            result = self.memory.decay_tick()
+            if result["transitions"] or result["auto_deleted"]:
+                memory_hash = self.memory_integrity.hash()
+                if memory_hash != before["memory_hash"]:
+                    before["memory_hash"] = memory_hash
+                    self._confirm_hashes(before, "定时记忆衰减")
+            return result
+
+    def _confirm_hashes(self, hashes: dict[str, str], reason: str) -> str:
         baseline_id = new_id("ais")
         self.db.execute(
             """

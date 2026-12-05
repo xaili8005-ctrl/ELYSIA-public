@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from action.action_manager import Tool
+from judgment.judgment_manager import JudgmentOpinion
 from tests.helpers import SystemHarness
 
 
@@ -24,6 +25,88 @@ class GoalExecutionSecurityTests(unittest.TestCase):
         self.assertIn("goal", result)
         self.assertEqual(result["goal"]["status"], "PLANNED")
         self.assertEqual(self.goals.get(goal_id)["status"], "PLANNED")
+
+    def _effect_goal(self, title, handler, *, steps=1):
+        self.system.action.tools.register(Tool("audit_effect", "synthetic", handler, external=True))
+        goal = self.goals.create_goal(title)
+        plan = [
+            {"title": f"synthetic {index}", "tool": "audit_effect", "arguments": {"value": index}}
+            for index in range(steps)
+        ]
+        self.db.execute("UPDATE goals SET plan=? WHERE goal_id=?", (json.dumps(plan), goal["goal_id"]))
+        return goal["goal_id"]
+
+    def test_judgment_blocking_opinion_prevents_goal_execution(self):
+        from unittest.mock import Mock
+
+        effect = Mock()
+        goal_id = self._effect_goal("blocked judgment", effect)
+        ticket = self.goals.authorize_execution(goal_id)
+        opinion = JudgmentOpinion("judgment-test", "fixture", "block", "high", blocking=True)
+        with patch.object(self.system.judgment, "review_action", return_value=opinion) as review:
+            result = self.system.elysia.execute_goal(goal_id, grant_id=ticket)
+        self.assertFalse(result["executed"])
+        self.assertEqual(result["judgment"]["judgment_id"], opinion.judgment_id)
+        self.assertTrue(review.call_args.kwargs["authorized"])
+        effect.assert_not_called()
+        self.assertIsNone(self.db.query_one(
+            "SELECT used_by FROM resource_grants WHERE grant_id=?", (ticket,)
+        )[0])
+
+    def test_resource_grant_expiry_revocation_and_goal_binding(self):
+        calls = []
+        goal_id = self._effect_goal("grant lifecycle", lambda value: calls.append(value) or True)
+        expired = self.goals.authorize_execution(goal_id, ttl_hours=-1)
+        revoked = self.goals.authorize_execution(goal_id)
+        self.system.guardian.resources.revoke(revoked)
+        other = self._effect_goal("wrong goal", lambda value: calls.append(value) or True)
+        wrong = self.goals.authorize_execution(other)
+        for ticket in (expired, revoked, wrong):
+            with self.subTest(ticket=ticket):
+                result = self.goals.execute(goal_id, grant_id=ticket, user_authorized=True)
+                self.assertFalse(result["executed"])
+                self.assertEqual(result["goal"]["status"], "WAITING_AUTHORIZATION")
+        self.assertEqual(calls, [])
+        valid = self.goals.authorize_execution(goal_id)
+        result = self.system.elysia.execute_goal(goal_id, grant_id=valid)
+        self.assertTrue(result["executed"])
+        self.assertEqual(calls, [0])
+        self.assertTrue(result["goal"]["user_authorized"])
+        self.assertIsNotNone(result["goal"]["authorized_at"])
+        self.assertIsNotNone(self.db.query_one(
+            "SELECT used_by FROM resource_grants WHERE grant_id=?", (valid,)
+        )[0])
+
+    def test_consumed_grant_cannot_be_reused_and_revocation_stops_next_step(self):
+        calls = []
+
+        def effect(value):
+            calls.append(value)
+            self.system.guardian.resources.revoke(ticket)
+            return True
+
+        goal_id = self._effect_goal("revoke while running", effect, steps=2)
+        ticket = self.goals.authorize_execution(goal_id)
+        result = self.goals.execute(goal_id, grant_id=ticket)
+        self.assertEqual(result["goal"]["status"], "PARTIAL")
+        self.assertEqual(calls, [0])
+        self.assertFalse(self.goals.execute(goal_id, grant_id=ticket)["executed"])
+        self.assertEqual(calls, [0])
+
+    def test_plan_change_and_backup_restore_require_reauthorization(self):
+        calls = []
+        goal_id = self._effect_goal("changed plan", lambda value: calls.append(value) or True)
+        original = self.goals.authorize_execution(goal_id)
+        plan = self.goals.get(goal_id)["plan"]
+        plan[0]["arguments"]["value"] = 9
+        self.db.execute("UPDATE goals SET plan=? WHERE goal_id=?", (json.dumps(plan), goal_id))
+        self.assertFalse(self.goals.execute(goal_id, grant_id=original)["executed"])
+        fresh = self.goals.authorize_execution(goal_id)
+        backup = self.system.backups.create("before_revocation")
+        self.system.guardian.resources.revoke(fresh)
+        self.system.backups.restore(backup)
+        self.assertFalse(self.goals.execute(goal_id, grant_id=fresh)["executed"])
+        self.assertEqual(calls, [])
 
     def test_safe_mode_blocks_goal_before_execution(self) -> None:
         goal = self.goals.create_goal("安全模式目标")

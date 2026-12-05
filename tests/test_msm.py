@@ -40,6 +40,8 @@ class MSMTests(unittest.TestCase):
             "user", [memory.id], requester_kind="user", requested_level="A2"
         )
         self.assertEqual(result["granted_level"], "A1")
+        self.assertEqual(result["items"][0]["summary"], "存在一条用户记忆")
+        self.assertNotIn("content", result["items"][0])
 
     def test_dream_memory_is_refused(self) -> None:
         memory = self.harness.write_memory(

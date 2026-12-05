@@ -31,7 +31,8 @@ class DreamMemoryBridge:
             content=content,
             mem_type=MemoryType.EXPERIENCE.value,
             source_type=SourceType.DREAM.value,
-            summary="特殊梦境：" + truncate("；".join(fragments), 100),
+            summary=("存在一段私人梦境" if privacy_level == "D3"
+                     else "特殊梦境：" + truncate("；".join(fragments), 100)),
             source_ref=dream.get("dream_id"),
             confidence=0.4,
             importance=0.7 if retention_mode == "full" else 0.55,
@@ -53,11 +54,15 @@ class DreamMemoryBridge:
         """梦境衍生经验必须先经清醒后的现实认知评估。"""
         if not approved:
             return None
+        source = self.memory.db.query_one("SELECT privacy_level FROM dream_records WHERE dream_id = ?", (dream_id,))
+        private = source is not None and source["privacy_level"] == "D3"
         candidate = MemoryCandidate(
             content=idea,
             mem_type=MemoryType.EXPERIENCE.value,
             source_type=SourceType.DREAM.value,
-            summary=truncate(idea, 100),
+            summary="存在一段私人梦境衍生经验" if private else truncate(idea, 100),
+            privacy_level="D3" if private else "normal",
+            protection_level=ProtectionLevel.PROTECTED.value if private else ProtectionLevel.NORMAL.value,
             source_ref=dream_id,
             confidence=0.35,
             importance=0.55,

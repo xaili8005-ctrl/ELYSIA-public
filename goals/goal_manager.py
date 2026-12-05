@@ -11,7 +11,8 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
-from action.action_manager import ActionManager
+from action.action_manager import ActionManager, Tool
+from judgment.judgment_manager import JudgmentManager
 from core.utils import hash_payload, json_dumps, json_loads, new_id, now, now_iso, parse_iso
 from memory.memory_manager import MemoryManager
 from memory.memory_types import MemoryCandidate, MemoryType, SourceType
@@ -123,10 +124,13 @@ class GoalManager:
 
     def __init__(
         self, db: Database, memory: MemoryManager, action: ActionManager,
+        *, judgment: JudgmentManager,
     ) -> None:
         self.db = db
         self.memory = memory
         self.action = action
+        self.judgment = judgment
+        self.guardian = action.checker.guardian
         self.planner = DevelopmentPlanner()
         self.evaluator = ProgressEvaluator()
         self.gap_detector = KnowledgeGapDetector()
@@ -278,25 +282,30 @@ class GoalManager:
     ) -> dict[str, Any]:
         if kind not in GOAL_KINDS:
             raise ValueError("未知目标类型")
-        authorized = bool(requires_payment and user_authorized)
-        status = "PLANNED" if authorized or not requires_payment else "WAITING_AUTHORIZATION"
+        status = "WAITING_AUTHORIZATION" if requires_payment else "PLANNED"
         goal_id = new_id("goal")
         plan = self.planner.plan(title, description)
         stamp = now_iso()
-        self.db.execute(
-            """
-            INSERT INTO goals
-            (goal_id, title, description, kind, status, value_score, risk_score,
-             requires_payment, plan, progress, created_at, updated_at,
-             user_authorized, authorized_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, ?)
-            """,
-            (
-                goal_id, title, description, kind, status, value_score, risk_score,
-                1 if requires_payment else 0, json_dumps(plan), stamp, stamp,
-                1 if authorized else 0, stamp if authorized else None,
-            ),
-        )
+        with self.db.transaction(immediate=True):
+            self.db.execute(
+                """
+                INSERT INTO goals
+                (goal_id, title, description, kind, status, value_score, risk_score,
+                 requires_payment, plan, progress, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?)
+                """,
+                (
+                    goal_id, title, description, kind, status, value_score, risk_score,
+                    int(requires_payment), json_dumps(plan), stamp, stamp,
+                ),
+            )
+            if user_authorized is True and self._review_steps(requires_payment, plan):
+                grant_id = self.authorize_execution(goal_id)
+                self.db.execute(
+                    "UPDATE goals SET execution_grant_id = ?, user_authorized = 1, authorized_at = ?, "
+                    "status = 'PLANNED' WHERE goal_id = ?",
+                    (grant_id, stamp, goal_id),
+                )
         return self.get(goal_id)
 
     def get(self, goal_id: str) -> dict[str, Any]:
@@ -320,7 +329,46 @@ class GoalManager:
             "created_at": goal.created_at,
         }
 
-    def execute(self, goal_id: str, *, user_authorized: bool = False) -> dict[str, Any]:
+    @staticmethod
+    def _tool_binding(tool: Tool, arguments: dict[str, Any]) -> str:
+        return hash_payload([tool.name, tool.external, tool.destructive, tool.requires_payment,
+                             tool.placeholder, tool.risk, arguments])
+
+    def _review_steps(self, requires_payment: bool, steps: list[dict[str, Any]]) -> list[tuple[str, Tool | None]]:
+        pending = []
+        for step in steps:
+            operation = step.get("tool", "note_write")
+            tool = self.action.tools.tools.get(operation)
+            if requires_payment or (tool and (tool.external or tool.destructive or tool.requires_payment)):
+                pending.append((operation, tool))
+        return pending
+
+    def _grant_scope(self, steps: list[dict[str, Any]], requires_payment: bool) -> tuple[str, set[str]]:
+        bindings = []
+        for step in steps:
+            name = step.get("tool", "note_write")
+            arguments = step.get("arguments", {})
+            tool = self.action.tools.tools.get(name)
+            bindings.append(self._tool_binding(tool, arguments) if tool else hash_payload([name, arguments]))
+        return hash_payload([requires_payment, bindings]), set(bindings)
+
+    def authorize_execution(self, goal_id: str, *, ttl_hours: float = 1.0) -> str:
+        """Issue a permit for the current plan after explicit user approval."""
+        with self.db.transaction(immediate=True):
+            goal = self.get(goal_id)
+            pending = [step for step in goal["plan"] if step.get("status") != "completed"]
+            scope, _ = self._grant_scope(pending, goal["requires_payment"])
+            return self.guardian.resources.grant(f"goal:{goal_id}", scope, ttl_hours=ttl_hours).grant_id
+
+    def _wait_for_authorization(self, goal_id: str) -> None:
+        self.db.execute(
+            "UPDATE goals SET status = 'WAITING_AUTHORIZATION', updated_at = ? WHERE goal_id = ?",
+            (now_iso(), goal_id),
+        )
+
+    def execute(
+        self, goal_id: str, *, user_authorized: bool = False, grant_id: str | None = None,
+    ) -> dict[str, Any]:
         # 授权校验与 EXECUTING CAS 必须在同一写事务内，避免并发请求重复产生副作用。
         lease_owner = new_id("goalrun")
         with self.db.transaction(immediate=True):
@@ -344,44 +392,75 @@ class GoalManager:
                         "SELECT * FROM goals WHERE goal_id = ?", (goal_id,)
                     )
                     goal = Goal.from_row(row)
-            if goal.status not in EXECUTABLE_GOAL_STATUSES and not (
-                goal.status == "WAITING_AUTHORIZATION" and goal.requires_payment
-            ):
+            if goal.status not in EXECUTABLE_GOAL_STATUSES and goal.status != "WAITING_AUTHORIZATION":
                 return {
                     "executed": False,
                     "reason": f"目标状态 {goal.status} 不允许执行",
                     "goal": self.get(goal_id),
                 }
 
-            action_authorized = goal.user_authorized or bool(user_authorized)
-            authorized = goal.user_authorized or (
-                goal.requires_payment and bool(user_authorized)
-            )
-            if goal.requires_payment and not authorized:
-                self.db.execute(
-                    "UPDATE goals SET status = 'WAITING_AUTHORIZATION', updated_at = ? "
-                    "WHERE goal_id = ?",
-                    (now_iso(), goal_id),
-                )
-                return {
-                    "executed": False,
-                    "reason": "涉及付费资源，必须先取得用户明确授权",
-                    "goal": self.get(goal_id),
+            plan, plan_changed = self._prepare_plan(goal.plan)
+            pending_steps = [step for step in plan if step.get("status") != "completed"]
+            review_steps = self._review_steps(goal.requires_payment, pending_steps)
+            scope, permitted_bindings = self._grant_scope(pending_steps, goal.requires_payment)
+            resource = f"goal:{goal_id}"
+            resources = self.guardian.resources
+            ticket = row["execution_grant_id"] if grant_id is None else grant_id
+            fresh_approval = grant_id is None and user_authorized is True
+            action_authorized = bool(review_steps and (
+                fresh_approval or (ticket and resources.check(ticket, resource, scope))
+            ))
+            for operation, tool in review_steps:
+                effects = {
+                    "external": bool(tool and tool.external),
+                    "payment": goal.requires_payment or bool(tool and tool.requires_payment),
+                    "destructive": bool(tool and tool.destructive),
                 }
+                opinion = self.judgment.review_action(
+                    operation, f"目标 {goal_id} 的步骤 {operation}", authorized=action_authorized, **effects,
+                )
+                if opinion.blocking or opinion.recommendation == "block" or (
+                    opinion.recommendation == "require_authorization" and not action_authorized
+                ):
+                    if not action_authorized:
+                        self._wait_for_authorization(goal_id)
+                    return {
+                        "executed": False,
+                        "reason": "独立审判阻断执行" if action_authorized else "需要有效的明确授权",
+                        "judgment": opinion.as_dict(),
+                        "goal": self.get(goal_id),
+                    }
+                allowed, reason, risk = self.guardian.check_action(
+                    operation, has_authorization=action_authorized, **effects,
+                )
+                if not allowed:
+                    if not action_authorized:
+                        self._wait_for_authorization(goal_id)
+                    self.guardian.blackbox.record(
+                        "action_blocked", actor="goal_manager", summary="目标步骤被 Guardian 拒绝",
+                        risk=risk, result=reason, payload={"goal_id": goal_id, "tool": operation},
+                    )
+                    return {"executed": False, "reason": reason, "goal": self.get(goal_id)}
 
             stamp = now_iso()
-            if goal.requires_payment and user_authorized and not goal.user_authorized:
+            if review_steps:
+                if not action_authorized:
+                    self._wait_for_authorization(goal_id)
+                    return {"executed": False, "reason": "需要有效的明确授权", "goal": self.get(goal_id)}
+                if fresh_approval:
+                    ticket = resources.grant(resource, scope).grant_id
+                if not resources.consume(ticket, resource, scope, owner=lease_owner):
+                    self._wait_for_authorization(goal_id)
+                    return {"executed": False, "reason": "资源授权已失效", "goal": self.get(goal_id)}
                 self.db.execute(
-                    "UPDATE goals SET user_authorized = 1, authorized_at = ?, "
-                    "updated_at = ? WHERE goal_id = ?",
-                    (stamp, stamp, goal_id),
+                    "UPDATE goals SET user_authorized = 1, authorized_at = ?, execution_grant_id = ? "
+                    "WHERE goal_id = ?", (stamp, ticket, goal_id),
                 )
-            if goal.status == "WAITING_AUTHORIZATION":
-                self.db.execute(
-                    "UPDATE goals SET status = 'PLANNED', updated_at = ? WHERE goal_id = ?",
-                    (stamp, goal_id),
+                self.guardian.blackbox.record(
+                    "goal_resource_grant_consumed", actor="goal_manager",
+                    summary="目标执行消耗一次范围授权", risk="high",
+                    payload={"goal_id": goal_id, "grant_id": ticket, "lease_owner": lease_owner},
                 )
-            plan, plan_changed = self._prepare_plan(goal.plan)
             if plan_changed:
                 self.db.execute(
                     "UPDATE goals SET plan = ?, updated_at = ? WHERE goal_id = ?",
@@ -391,7 +470,7 @@ class GoalManager:
             claimed = self.db.execute(
                 "UPDATE goals SET status = 'EXECUTING', execution_lease_owner = ?, "
                 "execution_lease_until = ?, updated_at = ? "
-                "WHERE goal_id = ? AND status IN ('PLANNED', 'PARTIAL')",
+                "WHERE goal_id = ? AND status IN ('PLANNED', 'PARTIAL', 'WAITING_AUTHORIZATION')",
                 (lease_owner, self._lease_expiry(), stamp, goal_id),
             )
             if claimed.rowcount != 1:
@@ -408,15 +487,20 @@ class GoalManager:
                 step["result"] for step in goal.plan
                 if step.get("status") == "completed" and isinstance(step.get("result"), dict)
             ]
-            pending_steps = [
-                step for step in goal.plan if step.get("status") != "completed"
-            ]
+            permit = {}
+            if action_authorized:
+                def check_step(tool: Tool, arguments: dict[str, Any]) -> bool:
+                    return (self._tool_binding(tool, arguments) in permitted_bindings
+                            and resources.check(ticket, resource, scope, owner=lease_owner))
+
+                permit["authorization_check"] = check_step
             try:
                 results = self.action.execute_plan(
                     pending_steps, has_user_authorization=action_authorized,
                     on_step=lambda step, outcome: self._checkpoint_step(
                         goal_id, lease_owner, step, outcome
                     ),
+                    **permit,
                 ) if pending_steps else []
             except Exception as exc:
                 # 失败任务与回退状态同事务落库，并释放当前执行租约。

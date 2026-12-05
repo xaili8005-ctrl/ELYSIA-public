@@ -817,11 +817,27 @@ class UnifiedAutonomousScheduler:
 
         with self._lock, self.db.transaction(immediate=True):
             # 1) 幂等去重：同一事件重复投递绝不造成重复行动
-            existing = self.db.query_one(
-                "SELECT task_id, status FROM autonomous_tasks WHERE dedup_key = ? OR task_id = ?",
-                (dedup_key, deterministic_id),
+            matches = self.db.query(
+                "SELECT task_id, scheduler_id, dedup_key, status, result_summary, started_at "
+                "FROM autonomous_tasks WHERE dedup_key = ? OR task_id = ? "
+                "ORDER BY task_id = ? DESC",
+                (dedup_key, deterministic_id, deterministic_id),
             )
-            if existing is not None:
+            existing = matches[0] if matches else None
+            resubmission = (
+                existing is not None
+                and len(matches) == 1
+                and kind == "user_task"
+                and existing["scheduler_id"] == self.scheduler_id
+                and existing["dedup_key"] == dedup_key
+                and (task_id is None or existing["task_id"] == task_id)
+                and existing["status"] == "INTERRUPTED"
+                and existing["result_summary"] == "awaiting_explicit_resubmit"
+                and existing["started_at"] is None
+            )
+            if resubmission:
+                deterministic_id = str(existing["task_id"])
+            elif existing is not None:
                 return {
                     "accepted": False,
                     "deduplicated": True,
@@ -863,6 +879,14 @@ class UnifiedAutonomousScheduler:
                     reject_reason = budget_reason
                     reject_status = "REJECTED_BUDGET"
 
+            if reject_reason and resubmission:
+                return {
+                    "accepted": False,
+                    "deduplicated": False,
+                    "task_id": deterministic_id,
+                    "status": reject_status,
+                    "reason": reject_reason,
+                }
             if reject_reason:
                 self.db.execute(
                     """
@@ -889,22 +913,41 @@ class UnifiedAutonomousScheduler:
                     "reason": reject_reason,
                 }
 
-            self.db.execute(
-                """
-                INSERT INTO autonomous_tasks
-                (task_id, scheduler_id, dedup_key, kind, priority, trigger_reason,
-                 source_event, status, cancellable, enqueued_generation,
-                 budget_tokens, budget_cost_cny, max_retries,
-                 deadline_at, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    deterministic_id, self.scheduler_id, dedup_key, kind, priority,
-                    trigger_reason.strip(), source_event.strip(),
-                    1 if cancellable else 0, gen, max(0, int(estimated_tokens)),
-                    max(0.0, float(estimated_cost_cny)), retries, deadline_str, now_str,
-                ),
-            )
+            if resubmission:
+                self.db.execute(
+                    """
+                    UPDATE autonomous_tasks
+                    SET status = 'QUEUED', trigger_reason = ?, cancellable = ?,
+                        enqueued_generation = ?, budget_tokens = ?, budget_cost_cny = ?,
+                        max_retries = ?, deadline_at = ?, finished_at = NULL,
+                        result_summary = 'explicitly_resubmitted', error_code = ''
+                    WHERE task_id = ?
+                    """,
+                    (trigger_reason.strip(), int(bool(cancellable)), gen,
+                     max(0, int(estimated_tokens)), max(0.0, float(estimated_cost_cny)),
+                     retries, deadline_str, deterministic_id),
+                )
+                self._audit(
+                    "scheduler_task_resubmitted", "重启后显式重交未执行的用户任务",
+                    payload={"task_id": deterministic_id},
+                )
+            else:
+                self.db.execute(
+                    """
+                    INSERT INTO autonomous_tasks
+                    (task_id, scheduler_id, dedup_key, kind, priority, trigger_reason,
+                     source_event, status, cancellable, enqueued_generation,
+                     budget_tokens, budget_cost_cny, max_retries,
+                     deadline_at, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        deterministic_id, self.scheduler_id, dedup_key, kind, priority,
+                        trigger_reason.strip(), source_event.strip(),
+                        1 if cancellable else 0, gen, max(0, int(estimated_tokens)),
+                        max(0.0, float(estimated_cost_cny)), retries, deadline_str, now_str,
+                    ),
+                )
             self._seq += 1
             item = _QueuedItem(
                 priority=priority,
@@ -918,7 +961,8 @@ class UnifiedAutonomousScheduler:
 
         self.event_bus.publish(
             "scheduler.task_queued",
-            {"task_id": deterministic_id, "kind": kind, "priority": priority, "trigger_reason": trigger_reason},
+            {"task_id": deterministic_id, "kind": kind, "priority": priority,
+             "trigger_reason": trigger_reason, "resubmitted": resubmission},
         )
         return {
             "accepted": True,

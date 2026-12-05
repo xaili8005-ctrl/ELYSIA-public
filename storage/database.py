@@ -325,6 +325,30 @@ CREATE TABLE IF NOT EXISTS memory_permissions (
     revoked_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS memory_tombstones (
+    memory_id TEXT PRIMARY KEY,
+    deleted_at TEXT NOT NULL,
+    reason TEXT,
+    actor TEXT
+);
+
+CREATE TABLE IF NOT EXISTS memory_consent_revocations (
+    consent_id TEXT PRIMARY KEY,
+    revoked_at TEXT NOT NULL,
+    actor TEXT
+);
+
+CREATE TABLE IF NOT EXISTS resource_grants (
+    grant_id TEXT PRIMARY KEY,
+    resource TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    issued_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    granted_by TEXT NOT NULL,
+    revoked_at TEXT,
+    used_by TEXT
+);
+
 CREATE TABLE IF NOT EXISTS memory_deletion_requests (
     request_id TEXT PRIMARY KEY,
     requester TEXT NOT NULL,
@@ -696,6 +720,8 @@ def migrate_goal_columns(connection: sqlite3.Connection) -> None:
         )
     if "authorized_at" not in columns:
         connection.execute("ALTER TABLE goals ADD COLUMN authorized_at TEXT")
+    if "execution_grant_id" not in columns:
+        connection.execute("ALTER TABLE goals ADD COLUMN execution_grant_id TEXT")
     if "execution_lease_owner" not in columns:
         connection.execute("ALTER TABLE goals ADD COLUMN execution_lease_owner TEXT")
     if "execution_lease_until" not in columns:
@@ -749,6 +775,14 @@ def migrate_schema(connection: sqlite3.Connection, database_path: str) -> None:
                 FROM qq_group_policies
                 """
             )
+        connection.execute(
+            "INSERT OR IGNORE INTO memory_tombstones (memory_id, deleted_at) "
+            "SELECT id, updated_at FROM memories WHERE lifecycle = 'DELETED'"
+        )
+        connection.execute(
+            "INSERT OR IGNORE INTO memory_consent_revocations (consent_id, revoked_at) "
+            "SELECT consent_id, COALESCE(revoked_at, issued_at) FROM memory_permissions WHERE revoked = 1"
+        )
         index_exists = connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'index' "
             "AND name = 'idx_memories_active_content_hash'"
@@ -774,6 +808,7 @@ class Database:
         self.path = str(path)
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._after_unlock: list[Callable[[], None]] | None = None
         self._conn = sqlite3.connect(
             self.path, check_same_thread=False, isolation_level=None
         )
@@ -809,17 +844,40 @@ class Database:
 
     @contextmanager
     def locked(self) -> Iterator[None]:
+        callbacks = None
+        try:
+            with self._lock:
+                if self._after_unlock is not None:
+                    yield
+                    return
+                callbacks = self._after_unlock = []
+                try:
+                    yield
+                finally:
+                    self._after_unlock = None
+        finally:
+            if callbacks is not None:
+                for callback in callbacks:
+                    callback()
+
+    def after_unlock(self, callback: Callable[[], None]) -> None:
+        """Defer work until the outer DB guard exits. Rolled back writes discard it."""
         with self._lock:
-            yield
+            if self._after_unlock is not None:
+                self._after_unlock.append(callback)
+                return
+        callback()
 
     @contextmanager
     def exclusive(
         self, *, finalize: Callable[[], None] | None = None,
         disable_foreign_keys: bool = False,
     ) -> Iterator[None]:
-        with self._lock:
+        with self.locked():
             if self._conn.in_transaction:
                 raise RuntimeError("当前数据库存在未完成事务，不能获取独占恢复锁")
+            callbacks = self._after_unlock
+            callback_start = len(callbacks)
             if disable_foreign_keys:
                 self._conn.execute("PRAGMA foreign_keys = OFF")
             try:
@@ -828,12 +886,14 @@ class Database:
                     try:
                         yield
                     except BaseException:
+                        del callbacks[callback_start:]
                         self._conn.execute("ROLLBACK")
                         raise
                     else:
                         try:
                             self._conn.execute("COMMIT")
                         except BaseException:
+                            del callbacks[callback_start:]
                             try:
                                 self._conn.execute("ROLLBACK")
                             except sqlite3.Error:
@@ -848,7 +908,9 @@ class Database:
 
     @contextmanager
     def transaction(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
-        with self._lock:
+        with self.locked():
+            callbacks = self._after_unlock
+            callback_start = len(callbacks)
             nested = self._conn.in_transaction
             self._conn.execute(
                 "SAVEPOINT elysia_nested" if nested else "BEGIN IMMEDIATE" if immediate else "BEGIN"
@@ -856,6 +918,7 @@ class Database:
             try:
                 yield self._conn
             except BaseException:
+                del callbacks[callback_start:]
                 if nested:
                     self._conn.execute("ROLLBACK TO elysia_nested")
                     self._conn.execute("RELEASE elysia_nested")
@@ -866,6 +929,7 @@ class Database:
                 try:
                     self._conn.execute("RELEASE elysia_nested" if nested else "COMMIT")
                 except BaseException:
+                    del callbacks[callback_start:]
                     try:
                         if nested:
                             self._conn.execute("ROLLBACK TO elysia_nested")

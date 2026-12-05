@@ -1,6 +1,6 @@
 """M06 记忆长期稳定性——备份与恢复演练（手册 9.2 / 12.3）。
 
-验证链路：写入 → 备份 → 变更 → 恢复 → 恢复后状态与备份时点一致；
+验证链路：恢复备份时点的普通记忆，同时保留备份之后已经确认的彻底删除；
 另验证恢复出的备份文件可作为独立数据库打开（重启后记忆仍可读）。
 """
 from __future__ import annotations
@@ -46,23 +46,23 @@ class BackupRestoreDrillTests(unittest.TestCase):
 
     def test_backup_then_restore_rolls_back_and_keeps_memory_readable(self):
         first = self._seed("我对花粉过敏。")
+        kept = self._seed("我喜欢晨间阅读。")
         before = self._snapshot()
         self.assertTrue(before)
 
         backup = self.system.backups.create("m06-drill")
         self.assertTrue(Path(backup).exists(), "备份文件应生成")
 
-        # 备份后发生变更：删除第一条 + 新增一条
-        self.system.elysia.decide_memory_deletion(first, "full_delete", "演练：误删")
+        # 备份后发生变更：主体确认彻底删除第一条，并新增一条普通记忆。
+        self.system.elysia.decide_memory_deletion(first, "full_delete", "演练：确认删除")
         self._seed("演练期间新增的记忆，不应在恢复后出现。")
         self.assertNotEqual(self._snapshot(), before)
 
-        # 恢复到备份时点
         self.system.backups.restore(backup)
-        after = self._snapshot()
-        self.assertEqual(after, before, "恢复后状态应与备份时点一致")
-        restored = self.manager.get(first)
-        self.assertEqual(restored.content, "我对花粉过敏。", "记忆恢复后可正常读取")
+        self.assertEqual(self._snapshot(), [row for row in before if row[0] != first])
+        self.assertEqual(self.manager.get(kept).content, "我喜欢晨间阅读。")
+        with self.assertRaises(KeyError):
+            self.manager.get(first)
 
     def test_backup_file_opens_as_independent_database(self):
         self._seed("重启后仍应可读的记忆。")

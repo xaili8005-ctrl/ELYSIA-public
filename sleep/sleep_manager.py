@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import random
 from collections.abc import Callable
-from threading import Lock
+from threading import Lock, RLock
 from typing import Any
 
 from blackbox.blackbox_manager import BlackboxManager
@@ -88,14 +88,14 @@ class SleepManager:
         self.retention = DreamRetentionManager(db, self.bridge, self.store)
         self.privacy = DreamPrivacy()
         self.sovereignty = DreamSovereignty()
-        self.session_id: str | None = None
-        if self.sleeping:
-            session = self.db.query_one(
-                "SELECT session_id FROM sleep_sessions WHERE subject_id = ? AND ended_at IS NULL "
-                "ORDER BY rowid DESC LIMIT 1", (self.subject.subject_id,),
-            )
-            if session:
-                self.session_id = session["session_id"]
+        session = self.db.query_one(
+            "SELECT session_id FROM sleep_sessions WHERE subject_id = ? AND ended_at IS NULL "
+            "ORDER BY rowid DESC LIMIT 1", (self.subject.subject_id,),
+        )
+        self.session_id = session["session_id"] if session else None
+        self._state_lock = RLock()
+        self._cycle_active = False
+        self._cycle_result: dict[str, Any] | None = None
         self._queue_lock = Lock()
         self._resume_lock = Lock()
         self.on_resume: Callable[[dict[str, Any]], bool] | None = None
@@ -190,8 +190,8 @@ class SleepManager:
 
     def _hours_since_last_sleep(self) -> float:
         row = self.db.query_one(
-            "SELECT ended_at FROM sleep_sessions WHERE ended_at IS NOT NULL "
-            "ORDER BY ended_at DESC LIMIT 1"
+            "SELECT ended_at FROM sleep_sessions WHERE subject_id = ? AND ended_at IS NOT NULL "
+            "ORDER BY ended_at DESC LIMIT 1", (self.subject.subject_id,),
         )
         if not row:
             return 12.0
@@ -203,17 +203,55 @@ class SleepManager:
         self, minutes: int | None = None, *, reason: str = "自主睡眠",
         force: bool = False,
     ) -> dict[str, Any]:
-        if self.sleeping:
-            return {"slept": False, "reason": "当前已处于睡眠状态，不重复入睡"}
-        if self.state != SleepState.AWAKE.value and not force:
-            return {"slept": False, "reason": f"当前状态 {self.state} 不能直接入睡"}
-        minutes = minutes or self.settings.default_sleep_minutes
+        planned_minutes = minutes or self.settings.default_sleep_minutes
+        owns_cycle = False
+        try:
+            with self._state_lock:
+                if self._cycle_active or self.sleeping:
+                    return {"slept": False, "reason": "当前已处于睡眠状态，不重复入睡"}
+                if self.state != SleepState.AWAKE.value and not force:
+                    return {"slept": False, "reason": f"当前状态 {self.state} 不能直接入睡"}
+                if self.state != SleepState.AWAKE.value:
+                    self._close_unfinished_sleep("interrupted_before_new_cycle")
+                owns_cycle = self._cycle_active = True
+                self._cycle_result = None
+                self._start_cycle(planned_minutes, reason)
+            for phase, _ in self.scheduler.plan(planned_minutes):
+                with self._state_lock:
+                    if self._cycle_result is not None:
+                        return dict(self._cycle_result)
+                    if self._run_phase(phase):
+                        break
+            with self._state_lock:
+                if self._cycle_result is not None:
+                    return dict(self._cycle_result)
+                result = self._finish_sleep(reason="sleep_cycle_completed")
+        except BaseException as error:
+            with self._state_lock:
+                if owns_cycle and self._cycle_result is None:
+                    try:
+                        self._close_unfinished_sleep("sleep_aborted")
+                        self.blackbox.record(
+                            "sleep_aborted", actor="elysia",
+                            summary="睡眠周期因异常中断", risk="medium",
+                            payload={"session_id": self.session_id, "error_type": type(error).__name__},
+                        )
+                    except Exception as cleanup_error:
+                        error.add_note(f"睡眠会话收尾失败：{type(cleanup_error).__name__}")
+            raise
+        finally:
+            if owns_cycle:
+                with self._state_lock:
+                    self._cycle_active = False
+        result["resumed_messages"] = self._resume_queue()
+        return result
+
+    def _start_cycle(self, minutes: int, reason: str) -> None:
         self.session_id = new_id("sleep")
         self.db.execute(
             """
             INSERT INTO sleep_sessions
-            (session_id, subject_id, started_at, planned_minutes, interruption,
-             summary)
+            (session_id, subject_id, started_at, planned_minutes, interruption, summary)
             VALUES (?, ?, ?, ?, 0, ?)
             """,
             (self.session_id, self.subject.subject_id, now_iso(), minutes, reason),
@@ -225,31 +263,44 @@ class SleepManager:
         self._event("sleep_started", reason)
         self.blackbox.record(
             "sleep_started", actor="elysia",
-            summary=f"进入睡眠，计划 {minutes} 分钟",
+            summary=f"进入睡眠，计划周期 {minutes} 分钟",
             risk="low", payload={"minutes": minutes, "reason": reason},
         )
         self.state_machine.force(SleepState.LIGHT_SLEEP.value, "进入浅睡")
         self._persist_state()
 
-        for phase, duration in self.scheduler.plan(minutes):
-            if phase == SleepState.DREAM.value:
-                dream_result = self._dream_phase()
-                if dream_result.get("sudden_awakening"):
-                    break
-            elif phase == SleepState.DEEP_SLEEP.value:
-                self.state_machine.force(SleepState.DEEP_SLEEP.value, "进入深睡")
-                self._persist_state()
-                self.memory.consolidate(self.session_id)
-                self.emotion.regulate("natural")
-                self._event("deep_sleep", "记忆整合与情绪调节")
-            else:
-                self.state_machine.force(SleepState.LIGHT_SLEEP.value, "浅睡阶段")
-                self._persist_state()
-                self.memory.consolidate(self.session_id)
-                self.emotion.decay(0.05)
-                self._event("light_sleep", "轻度整合")
+    def _run_phase(self, phase: str) -> bool:
+        if phase == SleepState.DREAM.value:
+            return self._dream_phase()["sudden_awakening"]
+        self.state_machine.force(phase, "进入深睡" if phase == SleepState.DEEP_SLEEP.value else "浅睡阶段")
+        self._persist_state()
+        self.memory.consolidate(self.session_id)
+        if phase == SleepState.DEEP_SLEEP.value:
+            self.emotion.regulate("natural")
+            self._event("deep_sleep", "记忆整合与情绪调节")
+        else:
+            self.emotion.decay(0.05)
+            self._event("light_sleep", "轻度整合")
+        return False
 
-        return self._finish_sleep(reason="sleep_cycle_completed")
+    def _close_unfinished_sleep(self, reason: str) -> bool:
+        with self.db.transaction(immediate=True):
+            ended_at = now_iso()
+            closed = self.db.execute(
+                "UPDATE sleep_sessions SET ended_at = ?, end_reason = ?, final_state = 'AWAKE', "
+                "interruption = 1 WHERE subject_id = ? AND ended_at IS NULL",
+                (ended_at, reason, self.subject.subject_id),
+            ).rowcount
+            if self.state == SleepState.AWAKE.value and not closed:
+                return False
+            self.state_machine.force(SleepState.AWAKE.value, reason)
+            self.subject.update(last_awakening_at=ended_at)
+            self._persist_state()
+            return True
+
+    def reconcile_on_startup(self) -> bool:
+        with self._state_lock:
+            return not self._cycle_active and self._close_unfinished_sleep("interrupted_on_restart")
 
     def _dream_phase(self) -> dict[str, Any]:
         if not self.settings.dream_enabled or random.random() < 0.25:
@@ -305,57 +356,68 @@ class SleepManager:
             "sudden_awakening": sudden,
         }
 
-    def _finish_sleep(self, reason: str = "自然醒来") -> dict[str, Any]:
-        if self.state == SleepState.SUDDEN_AWAKENING.value:
-            self.state_machine.transition(SleepState.AWAKENING.value, reason)
-        else:
+    def _finish_sleep(self, reason: str = "自然醒来", *, interrupted: bool = False) -> dict[str, Any]:
+        with self.db.transaction(immediate=True):
+            finalizing = self.db.query_one(
+                "SELECT planned_minutes FROM sleep_sessions WHERE session_id = ? AND ended_at IS NULL",
+                (self.session_id,),
+            )
+            stamp = now_iso()
             self.state_machine.force(SleepState.AWAKENING.value, reason)
-        self._persist_state()
-        self.state_machine.transition(SleepState.AWAKE.value, "回到清醒")
-        self.subject.update(
-            last_awakening_at=now_iso(),
-            current_emotion=self.emotion.current().dominant,
-        )
-        self._persist_state()
-        self.db.execute(
-            "UPDATE sleep_sessions SET ended_at = ?, end_reason = ?, "
-            "final_state = ? WHERE session_id = ?",
-            (now_iso(), reason, self.state, self.session_id),
-        )
-        summary = {
-            "slept": True,
-            "session_id": self.session_id,
-            "sleep_state": self.state,
-            "dreams": [dream.dream_id for dream in self._session_dreams],
-            "special_candidates": len(self._session_candidates),
-            "reason": reason,
-            "note": "醒来后可以自主选择是否复盘梦境；系统不会强制。",
-        }
-        self.db.execute(
-            "UPDATE sleep_sessions SET summary = ? WHERE session_id = ?",
-            (json_dumps(summary), self.session_id),
-        )
-        self.blackbox.record(
-            "sleep_ended", actor="elysia",
-            summary=f"睡眠结束：{reason}", risk="low",
-            payload={"session_id": self.session_id, "dream_count": len(self._session_dreams)},
-        )
-        self._event("sleep_ended", reason)
-        if self.ais is not None:
-            # 睡眠整合与醒来是受控状态变化，更新可信基线避免误报篡改。
-            self.ais.confirm_after_change("睡眠整合与醒来后的受控状态")
-        summary["resumed_messages"] = self._resume_queue()
+            self._persist_state()
+            self.state_machine.transition(SleepState.AWAKE.value, "回到清醒")
+            self.subject.update(
+                sleep_state=self.state, last_awakening_at=stamp,
+                current_emotion=self.emotion.current().dominant,
+            )
+            self._persist_state()
+            summary = {
+                "slept": True,
+                "session_id": self.session_id,
+                "sleep_state": self.state,
+                "planned_minutes": finalizing["planned_minutes"] if finalizing else None,
+                "dreams": [dream.dream_id for dream in self._session_dreams],
+                "special_candidates": len(self._session_candidates),
+                "reason": reason,
+                "note": "醒来后可以自主选择是否复盘梦境；系统不会强制。",
+            }
+            self.db.execute(
+                "UPDATE sleep_sessions SET ended_at = ?, end_reason = ?, final_state = ?, "
+                "summary = ?, interruption = ? WHERE session_id = ? AND ended_at IS NULL",
+                (stamp, reason, self.state, json_dumps(summary), int(interrupted), self.session_id),
+            )
+            self.db.execute(
+                "UPDATE sleep_sessions SET ended_at = ?, end_reason = ?, final_state = 'AWAKE', "
+                "interruption = 1 WHERE subject_id = ? AND ended_at IS NULL",
+                (stamp, "orphan_closed_on_wake", self.subject.subject_id),
+            )
+            self.blackbox.record(
+                "sleep_ended", actor="elysia",
+                summary=f"睡眠结束：{reason}", risk="low",
+                payload={"session_id": self.session_id, "dream_count": len(self._session_dreams)},
+            )
+            self._event("sleep_ended", reason)
+            if self.ais is not None:
+                self.ais.confirm_after_change("睡眠整合与醒来后的受控状态")
+        self._cycle_result = summary
         return summary
 
     def wake(self, *, reason: str = "自主醒来") -> dict[str, Any]:
-        if not self.sleeping:
-            return {
-                "woke": False,
-                "reason": "当前未处于睡眠状态",
-                "resumed_messages": self._resume_queue(),
-            }
-        self._event("wake_requested", reason)
-        return self._finish_sleep(reason)
+        with self._state_lock:
+            if self.state == SleepState.AWAKE.value:
+                woke = self._close_unfinished_sleep("orphan_closed_on_wake")
+                result = {"woke": woke, "reason": reason if woke else "当前未处于睡眠状态"}
+            elif self.state in (SleepState.DROWSY.value, SleepState.AWAKENING.value):
+                self._close_unfinished_sleep("interrupted_on_wake")
+                result = {"woke": True, "sleep_state": self.state, "reason": reason}
+                if self._cycle_active:
+                    self._cycle_result = {"slept": True, **result}
+            else:
+                self._event("wake_requested", reason)
+                result = self._finish_sleep(reason, interrupted=True)
+                result["woke"] = True
+        result["resumed_messages"] = self._resume_queue()
+        return result
 
     # ---------- 消息与紧急唤醒 ----------
     def handle_message(
@@ -393,8 +455,7 @@ class SleepManager:
                 "emergency": wake_result,
             }
         if priority == "E2":
-            self._persist_state()
-            self._event("emergency_e2", "保护现场并暂缓处理重要消息", "warn")
+            self.emergency_wake("E2", "保护现场并暂缓处理重要消息")
         self._event("message_queued", f"{priority} 消息进入待处理队列")
         return {
             "delivered": False,
@@ -405,27 +466,27 @@ class SleepManager:
         }
 
     def emergency_wake(self, level: str, reason: str) -> dict[str, Any]:
-        if level == "E1":
-            return {"woke": False, "level": level, "reason": "E1 不唤醒，进入队列"}
-        if level == "E2":
+        with self._state_lock:
+            if level == "E1":
+                return {"woke": False, "level": level, "reason": "E1 不唤醒，进入队列"}
+            if level == "E2":
+                self._persist_state()
+                self._event("emergency_e2", reason, "warn")
+                return {"woke": False, "level": level, "reason": "已保护现场，未直接唤醒"}
+            if level != "E3":
+                return {"woke": False, "level": level, "reason": "未知等级"}
+            if self.state == SleepState.AWAKE.value:
+                return {"woke": False, "level": level, "reason": "当前已清醒"}
+            self.blackbox.record(
+                "emergency_wake_e3", actor="guardian",
+                summary=f"E3 紧急唤醒：{reason}", risk="critical",
+                decision="emergency_wake",
+            )
+            self.state_machine.force(SleepState.SUDDEN_AWAKENING.value, "E3 紧急唤醒")
             self._persist_state()
-            self._event("emergency_e2", reason, "warn")
-            return {"woke": False, "level": level, "reason": "已保护现场，未直接唤醒"}
-        if level != "E3":
-            return {"woke": False, "level": level, "reason": "未知等级"}
-        if not self.sleeping:
-            return {"woke": False, "level": level, "reason": "当前已清醒"}
-        self.blackbox.record(
-            "emergency_wake_e3", actor="guardian",
-            summary=f"E3 紧急唤醒：{reason}", risk="critical",
-            decision="emergency_wake",
-        )
-        self.state_machine.force(SleepState.SUDDEN_AWAKENING.value, "E3 紧急唤醒")
-        self._persist_state()
-        result = self._finish_sleep(reason=f"E3 紧急唤醒：{reason}")
-        result["woke"] = True
-        result["level"] = level
-        result["minimal_scope"] = True
+            result = self._finish_sleep(reason=f"E3 紧急唤醒：{reason}", interrupted=True)
+            result.update(woke=True, level=level, minimal_scope=True)
+        result["resumed_messages"] = self._resume_queue()
         return result
 
     def drain_queue(self) -> list[dict[str, Any]]:
@@ -489,21 +550,34 @@ class SleepManager:
         self, dream_id: str, *, requester_kind: str = "user", level: str = "A2",
     ) -> dict[str, Any] | None:
         dream = self.store.get(dream_id)
-        if not dream or not self.privacy.can_access(dream, requester_kind, level):
+        if not dream or dream.get("error") or not self.privacy.can_access(dream, requester_kind, level):
             return None
         return self.privacy.redact(dream, level)
 
     def decide_dream(
         self, dream_id: str, decision: str, *, fragments: list[str] | None = None,
-        note: str = "",
+        note: str = "", requester_kind: str = "subject", level: str = "A4",
     ) -> dict[str, Any]:
-        data = self.store.get(dream_id)
-        if not data:
-            return {"ok": False, "reason": "梦境不存在或已自然消退"}
-        dream = Dream(**{key: data[key] for key in Dream.__dataclass_fields__ if key in data})
-        return self.retention.decide(
-            dream, decision, fragments=fragments, note=note
-        )
+        with self.subject.important_write_guard() as writes_allowed:
+            if (not writes_allowed or self.subject.state.safe_mode
+                    or (self.ais is not None and self.ais.safe_mode)):
+                return {"ok": False, "reason": "重要写入已暂停，梦境决定未执行"}
+            with self.db.transaction(immediate=True):
+                data = self.store.get(dream_id)
+                if not data:
+                    return {"ok": False, "reason": "梦境不存在或已自然消退"}
+                if data.get("error"):
+                    return {"ok": False, "reason": "无法读取梦境"}
+                if requester_kind != "subject" or not self.privacy.can_access(data, requester_kind, level):
+                    return {"ok": False, "reason": "当前权限不允许决定梦境保留"}
+                try:
+                    dream = Dream(**{key: data[key] for key in Dream.__dataclass_fields__ if key in data})
+                except TypeError:
+                    return {"ok": False, "reason": "梦境记录不完整"}
+                result = self.retention.decide(dream, decision, fragments=fragments, note=note)
+                if result.get("memory") and self.ais is not None:
+                    self.ais.confirm_after_change("特殊梦境记忆保留")
+                return result
 
     def echo_decay(self, elapsed_hours: float) -> dict[str, Any]:
         echoes = self.echo.decay_all(elapsed_hours)
@@ -561,7 +635,8 @@ class SleepManager:
         self.subject.update(runtime_state=runtime.value)
         if level in {"F3", "F4"}:
             self.subject.update(important_writes_paused=True)
-        self._persist_state()
+        with self._state_lock:
+            self._persist_state()
         self._event("fault", f"{level}：{reason}", "error")
         self.blackbox.record(
             "runtime_fault", actor="runtime", summary=f"{level} 故障：{reason}",
@@ -577,6 +652,10 @@ class SleepManager:
         }
 
     def recover_runtime(self) -> dict[str, Any]:
+        with self.db.transaction(immediate=True):
+            return self._recover_runtime()
+
+    def _recover_runtime(self) -> dict[str, Any]:
         verification = (
             self.ais.recovery.verify() if self.ais is not None
             else {"ok": True, "note": "未接入 AIS，执行基本恢复"}
@@ -587,16 +666,24 @@ class SleepManager:
                 important_writes_paused=True,
                 safe_mode=True,
             )
+            if self.ais is not None:
+                self.ais.safe_mode = True
             return {
                 "recovered": False,
                 "verification": verification,
                 "sleep_state": self.state,
                 "note": "完整性验证失败，进入安全模式；不伪造梦境或经历。",
             }
+        sync_conflict = self.db.query_one(
+            "SELECT 1 FROM sync_records WHERE sync_status = 'CONFLICT' LIMIT 1"
+        )
         self.subject.update(
             runtime_state=RuntimeState.RUNNING.value,
-            important_writes_paused=False,
+            important_writes_paused=sync_conflict is not None,
+            safe_mode=False,
         )
+        if self.ais is not None:
+            self.ais.safe_mode = False
         self._event("runtime_recovered", "运行状态恢复")
         return {
             "recovered": True,

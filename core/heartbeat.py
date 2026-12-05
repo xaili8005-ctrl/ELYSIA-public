@@ -173,7 +173,10 @@ class Heartbeat:
     # ---- 具体任务 ------------------------------------------------------
 
     def _decay(self) -> dict[str, Any]:
-        result = self.system.memory.decay_tick()
+        with self.system.subject.important_write_guard() as allowed:
+            if not allowed or self.system.subject.state.safe_mode or self.system.ais.safe_mode:
+                return {"skipped": "writes_paused"}
+            result = self.system.ais.decay_memory()
         self.system.event_bus.publish("memory.decay", result)
         return result
 

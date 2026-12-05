@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import logging
 from typing import Any, Callable
 
 from config.settings import Settings
@@ -105,32 +106,49 @@ class MemoryManager:
         self.emotion_bridge = None
         # 向量检索（可插拔）：远程嵌入优先，未配置或失败时本地降级
         self.embeddings = embedding_manager
+        self.embedding_failure_count = 0
         self.reranker = reranker
 
     # ---------- 向量检索 ----------
-    def _store_vector(self, memory_id: str, text: str) -> None:
-        """写入记忆向量；失败静默降级为纯词面检索。"""
+    def _store_vector(self, memory_id: str, text: str, *, expected_version: int | None = None) -> None:
         if self.embeddings is None:
             return
+        if expected_version is None:
+            row = self.db.query_one("SELECT version FROM memories WHERE id = ?", (memory_id,))
+            if row is None:
+                return
+            expected_version = row["version"]
+        self.db.after_unlock(lambda: self._embed_vector(memory_id, text, expected_version))
+
+    def _embed_vector(self, memory_id: str, text: str, expected_version: int) -> None:
+        eligible = "id = ? AND lifecycle = 'ACTIVE' AND version = ? AND content = ? AND privacy_level <> 'D3'"
+        identity = (memory_id, expected_version, text)
         try:
+            if self.db.query_one(f"SELECT 1 FROM memories WHERE {eligible}", identity) is None:
+                return
             result = self.embeddings.embed([text])[0]
             if not result.vector:
                 return
-            self.db.execute(
-                "INSERT INTO memory_vectors "
-                "(id, memory_id, dim, vector, model, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(memory_id) DO UPDATE SET "
-                "dim = excluded.dim, vector = excluded.vector, "
-                "model = excluded.model, created_at = excluded.created_at",
-                (
-                    new_id("vec"), memory_id, len(result.vector),
-                    pack_vector(result.vector), result.model, now_iso(),
-                ),
-            )
-        except Exception:
-            # 向量层故障不能阻断记忆写入主流程
-            pass
+            with self.db.transaction(immediate=True):
+                self.db.execute(
+                    "INSERT INTO memory_vectors (id, memory_id, dim, vector, model, created_at) "
+                    "SELECT ?, id, ?, ?, ?, ? FROM memories "
+                    f"WHERE {eligible} "
+                    "ON CONFLICT(memory_id) DO UPDATE SET "
+                    "dim = excluded.dim, vector = excluded.vector, "
+                    "model = excluded.model, created_at = excluded.created_at",
+                    (
+                        new_id("vec"), len(result.vector), pack_vector(result.vector),
+                        result.model, now_iso(), *identity,
+                    ),
+                )
+        except Exception as exc:
+            self.embedding_failure_count += 1
+            count = self.embedding_failure_count
+            if count == 1 or count % 100 == 0:
+                logging.getLogger(__name__).warning(
+                    "记忆向量写入失败 count=%d error=%s", count, type(exc).__name__
+                )
 
     def _vector_similarities(self, query: str) -> dict[str, float]:
         """查询向量与全库向量的余弦相似度映射；无向量层时返回空。"""
@@ -142,7 +160,9 @@ class MemoryManager:
                 return {}
             query_vec = result.vector
             rows = self.db.query(
-                "SELECT memory_id, vector FROM memory_vectors WHERE model = ? AND dim = ?",
+                "SELECT v.memory_id, v.vector FROM memory_vectors v JOIN memories m ON m.id = v.memory_id "
+                "WHERE v.model = ? AND v.dim = ? AND m.lifecycle NOT IN ('ARCHIVED', 'DELETED') "
+                "AND m.privacy_level <> 'D3'",
                 (result.model, len(query_vec)),
             )
             sims: dict[str, float] = {}
@@ -169,6 +189,8 @@ class MemoryManager:
         # 内容去重：同一主体下完全相同的内容不重复入库，
         # 命中时提升使用度后复用原记忆，避免重复运行产生重复条目。
         context_tags = [tag for tag in candidate.tags if tag.startswith("context:")]
+        if candidate.privacy_level == "D3":
+            context_tags.append("privacy:D3")
         digest = content_hash(
             json_dumps([candidate.content, context_tags, candidate.correction_target])
             if context_tags else candidate.content
@@ -179,6 +201,7 @@ class MemoryManager:
             "SELECT * FROM memories WHERE subject_id = ? AND content_hash = ? "
             "AND lifecycle NOT IN ('DELETED', 'ARCHIVED') "
             "AND NOT EXISTS (SELECT 1 FROM json_each(memories.tags) WHERE value = 'context:retracted') "
+            + ("AND privacy_level = 'D3' " if candidate.privacy_level == "D3" else "AND privacy_level <> 'D3' ")
             + scope_clause + " LIMIT 1"
         )
         duplicate_params = (self.subject_id, digest, *scope_params)
@@ -230,7 +253,7 @@ class MemoryManager:
         memory_id = new_id("mem")
         stamp = now_iso(timespec="microseconds")
         summary = candidate.summary or truncate(candidate.content, 120)
-        # 多语句写操作包事务：记忆、复查计划、关联、冲突登记、向量
+        # 本地写入保持原子性。向量在最外层写入提交并释放锁后生成。
         # 要么全部成功，要么整体回滚，不留半完成状态。
         with self.db.transaction(immediate=True):
             cursor = self.db.execute(
@@ -296,7 +319,8 @@ class MemoryManager:
                     self.register_conflict(memory_id, conflict.id, "写入内容疑似矛盾")
             if "context:correction_pending" in candidate.tags:
                 self._write_dialogue_correction(memory_id, candidate)
-            self._store_vector(memory_id, candidate.content)
+            written = self.get(memory_id)
+            self._store_vector(memory_id, candidate.content, expected_version=written.version)
         if self.audit:
             self.audit(
                 "memory_written",
@@ -304,7 +328,7 @@ class MemoryManager:
                 risk="low",
                 payload={"memory_id": memory_id, "notes": notes},
             )
-        return self.get(memory_id)
+        return written
 
     def _write_dialogue_correction(self, memory_id: str, candidate: MemoryCandidate) -> None:
         from memory.dialogue_context import classify_dialogue, is_explicit_reversal
@@ -385,8 +409,11 @@ class MemoryManager:
     def list(
         self, limit: int = 20, mem_type: str | None = None,
         include_archived: bool = False, scope: str | None = None,
+        *, include_d3_dream: bool = False,
     ) -> list[Memory]:
         clauses = ["lifecycle != 'DELETED'"]
+        if not include_d3_dream:
+            clauses.append("privacy_level <> 'D3'")
         params: list[Any] = []
         scope_clause, scope_params = self._scope_filter(scope)
         clauses.append(scope_clause.removeprefix("AND "))
@@ -430,6 +457,7 @@ class MemoryManager:
         mem_types: list[str] | None = None,
         include_archived: bool = False,
         scope: str | None = None,
+        *, include_d3_dream: bool = False,
     ) -> list[RetrievedMemory]:
         import math
 
@@ -443,6 +471,8 @@ class MemoryManager:
             token for token in query_tokens if token not in GENERIC_QUERY_TOKENS
         }
         scope_clause, scope_params = self._scope_filter(scope)
+        if not include_d3_dream:
+            scope_clause += " AND memories.privacy_level <> 'D3'"
         rows = self.db.query(
             "SELECT * FROM memories WHERE lifecycle != 'DELETED' " + scope_clause,
             scope_params,
@@ -525,7 +555,7 @@ class MemoryManager:
         # 兜底：非法 limit（负数/零/非整数）一律回落到默认值，避免切片丢尾
         if not isinstance(limit, int) or limit <= 0:
             limit = 5
-        if self.reranker is not None:
+        if not include_d3_dream and self.reranker is not None:
             # 重排序只作用于有界候选集，不修改原文、来源或证据相关度。
             pool = results[:max(limit, min(3 * limit, 50))]
             results = self._rerank(query, pool) + results[len(pool):]
@@ -600,7 +630,7 @@ class MemoryManager:
         scope_clause, scope_params = self._scope_filter(scope)
         rows = self.db.query(
             "SELECT * FROM memories WHERE lifecycle NOT IN ('DELETED', 'ARCHIVED') "
-            + scope_clause + " LIMIT 500",
+            "AND privacy_level <> 'D3' " + scope_clause + " LIMIT 500",
             scope_params,
         )
         conflicts: list[Memory] = []
@@ -903,16 +933,19 @@ class MemoryManager:
 
         受保护/人格记忆只能由主体明确授权删除；普通模块调用会被拒绝。
         """
-        memory = self.get(memory_id)
-        if memory.protected or memory.reinforcement >= 4:
-            if authorized_by != self.subject_id or not force:
-                return {
-                    "deleted": False,
-                    "reason": "受保护记忆或 L4 核心记忆需要主体明确授权",
-                }
-        from_at = memory.lifecycle
-        # 多语句写操作包事务：中途失败整体回滚，不留半完成状态
-        with self.db.transaction():
+        with self.db.transaction(immediate=True):
+            memory = self.get(memory_id)
+            if memory.protected or memory.reinforcement >= 4:
+                if authorized_by != self.subject_id or not force:
+                    return {
+                        "deleted": False,
+                        "reason": "受保护记忆或 L4 核心记忆需要主体明确授权",
+                    }
+            from_at = memory.lifecycle
+            self.db.execute(
+                "INSERT OR IGNORE INTO memory_tombstones (memory_id, deleted_at, actor) VALUES (?, ?, ?)",
+                (memory_id, now_iso(), authorized_by),
+            )
             # 数据库、关系、复查、摘要等副本同步处理；备份需要独立清理流程。
             self.db.execute(
                 "DELETE FROM memory_relations WHERE from_id = ? OR to_id = ?",
