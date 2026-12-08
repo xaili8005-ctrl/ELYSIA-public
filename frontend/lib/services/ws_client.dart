@@ -99,6 +99,7 @@ class WsClient extends ChangeNotifier {
 
   void disconnect() {
     _manualClose = true;
+    _failedAttempts = 0;
     _reconnectTimer?.cancel();
     _attempt++; // 作废在途连接，避免旧配置的回调用新状态覆盖界面
     _subscription?.cancel();
@@ -135,7 +136,9 @@ class WsClient extends ChangeNotifier {
     if (socket == null || _state != WsState.connected) {
       return;
     }
-    socket.send(jsonEncode(payload));
+    try {
+      socket.send(jsonEncode(payload));
+    } catch (_) {}
   }
 
   void _onData(String data) {

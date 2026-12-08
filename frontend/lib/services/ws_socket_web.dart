@@ -11,17 +11,17 @@ export 'ws_socket_types.dart' show WsConnection, WsConnectException;
 /// Web 平台实现：dart:html WebSocket（浏览器原生 WS，不受 CORS 限制）。
 class _WebWsConnection implements WsConnection {
   _WebWsConnection(this._socket) {
-    _socket.onMessage.listen((html.MessageEvent event) {
-      if (!_controller.isClosed) {
+    _msgSub = _socket.onMessage.listen((html.MessageEvent event) {
+      if (!_controller.isClosed && event.data is String) {
         _controller.add(event.data as String);
       }
     });
-    _socket.onError.listen((html.Event event) {
+    _errSub = _socket.onError.listen((html.Event event) {
       if (!_controller.isClosed) {
         _controller.addError(event);
       }
     });
-    _socket.onClose.listen((html.CloseEvent _) {
+    _closeSub = _socket.onClose.listen((html.CloseEvent _) {
       if (!_controller.isClosed) {
         unawaited(_controller.close());
       }
@@ -29,6 +29,9 @@ class _WebWsConnection implements WsConnection {
   }
 
   final html.WebSocket _socket;
+  late final StreamSubscription<html.MessageEvent> _msgSub;
+  late final StreamSubscription<html.Event> _errSub;
+  late final StreamSubscription<html.CloseEvent> _closeSub;
   final StreamController<String> _controller =
       StreamController<String>.broadcast();
 
@@ -40,6 +43,9 @@ class _WebWsConnection implements WsConnection {
 
   @override
   Future<void> close() async {
+    await _msgSub.cancel();
+    await _errSub.cancel();
+    await _closeSub.cancel();
     if (_controller.isClosed) return;
     _socket.close();
     await _controller.close();
@@ -53,12 +59,46 @@ Future<WsConnection?> wsConnect(String url,
   final Duration limit = timeout ?? const Duration(seconds: 10);
   final html.WebSocket socket = html.WebSocket(url);
   try {
-    // 构造即开始连接；成功触发 onOpen，失败走 onError（此处用超时兜底）
-    await socket.onOpen.first.timeout(limit);
+    // 构造即开始连接；成功触发 onOpen，失败走 onError/onClose（此处用超时兜底）
+    final completer = Completer<void>();
+    late final StreamSubscription<html.Event> openSub;
+    late final StreamSubscription<html.Event> errorSub;
+    late final StreamSubscription<html.CloseEvent> closeSub;
+    void cleanup() {
+      openSub.cancel();
+      errorSub.cancel();
+      closeSub.cancel();
+    }
+    openSub = socket.onOpen.listen((_) {
+      cleanup();
+      if (!completer.isCompleted) {
+        completer.complete();
+      }
+    });
+    errorSub = socket.onError.listen((_) {
+      cleanup();
+      if (!completer.isCompleted) {
+        completer.completeError(
+          WsConnectException('无法连接到服务（请确认后端已启动）'),
+        );
+      }
+    });
+    closeSub = socket.onClose.listen((_) {
+      cleanup();
+      if (!completer.isCompleted) {
+        completer.completeError(
+          WsConnectException('无法连接到服务（请确认后端已启动）'),
+        );
+      }
+    });
+    await completer.future.timeout(limit);
     return _WebWsConnection(socket);
   } on TimeoutException {
     socket.close();
     throw WsConnectException('连接超时（${limit.inSeconds} 秒）');
+  } on WsConnectException {
+    socket.close();
+    rethrow;
   } catch (error) {
     socket.close();
     throw WsConnectException('无法连接到服务（请确认后端已启动）');

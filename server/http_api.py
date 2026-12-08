@@ -11,6 +11,8 @@
 HTTP 接口一览（全部返回 JSON）：
     GET  /health                 存活探针（唯一免鉴权接口）
     GET  /status                 主体完整状态（人格/情绪/睡眠/AIS）
+    GET  /self-update/runs       自更新运行历史与熔断状态
+    GET  /self-update/runs/<id>  脱敏的运行详情和早报
     GET  /memories?query=关键词  记忆检索（只读）
     GET  /history?limit=20       会话历史补发（按会话从数据库读取）
     GET  /presentation           表现层状态（情绪/动作/语音能力，只读）
@@ -62,19 +64,36 @@ from urllib.parse import parse_qs, unquote, urljoin, urlparse, urlsplit, urlunsp
 
 from config.settings import http_listener_config, load_settings
 from core.heartbeat import Heartbeat
-from language.quoted_message import quote_data
+from language.quoted_message import UNSUPPORTED_TYPES, quote_data
 from core.system_coordinator import SystemCoordinator
 from interaction.presentation import build_presentation
 from interaction.conversation_manager import ClientMessageConflictError
 from learning.group_materials import (
     AuditUnavailable,
     GroupMaterialError,
+    GroupMaterialManager,
     InvalidTransition,
     MaterialExpired,
     PolicyError,
     VersionConflict,
 )
+from memory.group_memory import GroupMemoryError, ScopeBoundaryViolationError
+from memory.group_memory_bridge import CORRECT, RETRACT_ALL, GroupMemoryActions, is_group_memory_command
 from model.video_processor import VideoProcessingError
+from vision import CameraCaptureError, VisionError
+from self_update.admin import AdminManager
+from self_update.redaction import redact_report
+
+GROUP_MEMORY_ROUTES = {
+    f"/internal/qq-group/memory/{operation}": operation
+    for operation in ("observe", "command", "context")
+}
+PUBLIC_SAFE_ROUTES = {
+    ("GET", "/memories/public-safe"), ("POST", "/memories/public-safe"),
+    ("POST", "/memories/public-safe/revoke"),
+}
+SELF_UPDATE_RUNS_PATH = "/self-update/runs"
+SELF_UPDATE_RUN_ID = re.compile(r"update_run_[0-9a-f]{16}")
 
 # WebSocket 握手固定 GUID（RFC 6455）
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -179,6 +198,31 @@ class _QuietThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = False
     block_on_close = True
 
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._active_sockets_lock = threading.Lock()
+        self._active_sockets: set[socket.socket] = set()
+
+    def process_request_thread(self, request, client_address) -> None:
+        if isinstance(request, socket.socket):
+            with self._active_sockets_lock:
+                self._active_sockets.add(request)
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            if isinstance(request, socket.socket):
+                with self._active_sockets_lock:
+                    self._active_sockets.discard(request)
+
+    def shutdown_active_sockets(self) -> None:
+        with self._active_sockets_lock:
+            sockets = list(self._active_sockets)
+        for sock in sockets:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
     def service_actions(self) -> None:
         super().service_actions()
         cleanup = getattr(self, "trace_cleanup", None)
@@ -248,7 +292,8 @@ class ElysiaHTTPServer:
         self._recover_link_proposals()
         self.system.event_bus.subscribe("proactive.message", self._on_proactive_message)
         self.heartbeat = (
-            Heartbeat(self.system) if self.system.settings.heartbeat_enabled else None
+            Heartbeat(self.system, private_connected=self._private_frontend_connected)
+            if self.system.settings.heartbeat_enabled else None
         )
 
     @staticmethod
@@ -264,12 +309,92 @@ class ElysiaHTTPServer:
 
     def handle_status(self) -> tuple[int, dict]:
         status = self.system.elysia.status()
+        status["code_commit_sha"] = getattr(self.system, "code_commit_sha", None)
         # 表现状态与主体快照一并下发，前端不必自行推导情绪→表现
         status["presentation"] = self._presentation()
         return 200, status
 
+    def handle_self_update_runs(self, run_id: str | None = None) -> tuple[int, dict]:
+        settings = self.system.settings
+        runs = self.system.self_update_runs
+        reports = self.system.self_update_reports
+        release = self.system.self_update_release
+        admin = AdminManager(settings, self.system.update_requests, runs, reports, release)
+        secrets = (
+            self.api_token, self.shutdown_token, settings.model_api_key,
+            settings.embedding_api_key, settings.self_update_reviewer_api_key,
+            settings.qq_group_ingest_token, settings.qq_group_review_token,
+            settings.qq_group_id_key, settings.qq_group_memory_id_key, settings.qq_owner_person_key,
+        )
+
+        def summary(row: dict) -> dict:
+            return {
+                "run_id": row["run_id"],
+                "request_id": row["request_id"],
+                "title": redact_report(str(row["title"]), secrets),
+                "risk": row["risk"],
+                "status": row["status"],
+                "started_at": row["started_at"],
+            }
+
+        if run_id is None:
+            return 200, {
+                "runs": [summary(row) for row in admin.list()],
+                "auto_apply_halted": release.is_auto_apply_halted(),
+                "auto_apply_enabled": settings.self_update_auto_apply,
+            }
+        if not SELF_UPDATE_RUN_ID.fullmatch(run_id) or (run := runs.get(run_id)) is None:
+            return 404, {"error": "更新运行不存在"}
+        try:
+            report = reports.read(run_id)
+        except ValueError:
+            return 404, {"error": "早报不存在"}
+        return 200, {
+            **summary(admin.run_summary(run)),
+            "finished_at": run.get("finished_at"),
+            "report": redact_report(report, secrets) if report is not None else None,
+        }
+
     def handle_presentation(self) -> tuple[int, dict]:
         return 200, self._presentation()
+
+    def handle_sleep_status(self) -> tuple[int, dict]:
+        """睡眠状态只读快照：仅返回元数据与近期会话摘要，不含梦境正文。"""
+        sleep = self.system.sleep
+        return 200, {
+            **sleep.status(),
+            "today_sleep_count": sleep.today_sleep_count(),
+            "recent_sessions": sleep.sleep_history(5),
+        }
+
+    def handle_dreams(self, limit: int = 10) -> tuple[int, dict]:
+        """脱敏梦境列表：固定使用 user/A2 权限过滤与脱敏，不暴露 D3 原文。"""
+        bounded = max(1, min(int(limit), 50))
+        dreams = self.system.sleep.dreams(bounded, requester_kind="user", level="A2")
+        return 200, {"count": len(dreams), "dreams": dreams}
+
+    def handle_sleep_consider(self, data: dict) -> tuple[int, dict]:
+        """触发一次爱莉希雅自主入睡评估；是否入睡仍由爱莉希雅本人决定。"""
+        dry_run = data.get("dry_run")
+        result = self.system.elysia.auto_sleep_check(
+            dry_run=bool(dry_run) if dry_run is not None else None,
+        )
+        return 200, result
+
+    def handle_sleep_wake(self, data: dict) -> tuple[int, dict]:
+        """手动唤醒正在睡眠中的主体并恢复待处理消息队列。"""
+        reason = str((data or {}).get("reason") or "服务端手动唤醒")
+        return 200, self.system.elysia.wake(reason=reason)
+
+    def _private_frontend_handlers(self) -> list:
+        with self._ws_sessions_lock:
+            return [
+                handler for handler, session in self._ws_sessions.items()
+                if session == "default" and ipaddress.ip_address(handler.client_address[0]).is_loopback
+            ]
+
+    def _private_frontend_connected(self) -> bool:
+        return bool(self._private_frontend_handlers())
 
     def _presentation(self, expression: str = "", action: str = "idle",
                       interaction: str = "idle") -> dict:
@@ -281,7 +406,22 @@ class ElysiaHTTPServer:
             interaction=interaction,
         )
 
-    def handle_memories(self, query: str, limit: int = 5) -> tuple[int, dict]:
+    def handle_memories(self, query: str, limit: int = 5, *, include_meta: bool = False) -> tuple[int, dict]:
+        scene_recall = getattr(getattr(self.system, "cognition", None), "scene_recall", None)
+        if scene_recall is not None:
+            retrieved = scene_recall.retrieve(query, "api_client", max(1, min(limit, 50)))
+            results = [{
+                "id": hit.memory.id,
+                "content": hit.memory.content,
+                "source_type": hit.memory.source_type,
+                "confidence": hit.memory.confidence,
+                "score": round(hit.score, 4),
+                "granted_level": retrieved.levels[hit.memory.id],
+            } for hit in retrieved.hits]
+            payload = {"query": query, "count": len(results), "results": results}
+            if include_meta:
+                payload["meta"] = retrieved.metadata()
+            return 200, payload
         results = []
         for hit in self.system.memory.search(query, limit=max(1, min(limit, 50))):
             approved = self.system.elysia.request_memory_access(
@@ -374,6 +514,20 @@ class ElysiaHTTPServer:
                                                                 **{key: data[key] for key in flags})
         return 200, {"trace_id": trace_id}
 
+    def handle_private_unsupported(self, data: dict) -> tuple[int, dict]:
+        session, event_id = data.get("conversation_id"), data.get("event_id")
+        types, received_at = data.get("types"), data.get("received_at")
+        if (set(data) != {"conversation_id", "event_id", "types", "received_at"}
+                or not isinstance(session, str) or not re.fullmatch(r"qq:private:[0-9]{1,20}", session)
+                or not isinstance(event_id, str) or not re.fullmatch(r"qq:[0-9a-f]{64}", event_id)
+                or not isinstance(types, list) or not 1 <= len(types) <= len(UNSUPPORTED_TYPES)
+                or any(not isinstance(kind, str) or kind not in UNSUPPORTED_TYPES for kind in types)
+                or type(received_at) not in (int, float) or not 0 < received_at < 253402300799):
+            return 400, {"error": "invalid private unsupported message marker"}
+        self.system.conversation.record_private_unsupported(
+            session, event_id, sorted(set(types)), datetime.fromtimestamp(received_at, timezone.utc).isoformat())
+        return 200, {"ok": True}
+
     def handle_video_analyze(self, file_path: str, question: str = "") -> tuple[int, dict]:
         if not file_path.strip():
             return 400, {"error": "缺少本地视频路径"}
@@ -395,6 +549,96 @@ class ElysiaHTTPServer:
                 expression=result["reply"], action="speaking",
                 interaction="chatting",
             ),
+        }
+
+    def handle_vision_devices(self) -> tuple[int, dict]:
+        return 200, {"devices": self.system.elysia.list_vision_devices()}
+
+    def handle_vision_snapshot(self, data: dict) -> tuple[int, dict]:
+        question = str(data.get("question", "")).strip()
+        camera_index = data.get("camera_index")
+        if isinstance(camera_index, bool):
+            raise ValueError("camera_index 不能为布尔值")
+        idx = int(camera_index) if camera_index is not None else None
+        if idx is not None and idx < 0:
+            raise ValueError("camera_index 不能为负数")
+        if len(question) > 1000:
+            raise ValueError("question 长度不能超过 1000 字符")
+        raw_b64 = data.get("image_base64")
+        if raw_b64:
+            import binascii
+            try:
+                frame_bytes = base64.b64decode(str(raw_b64), validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise ValueError("image_base64 不是合法的 Base64 编码") from exc
+        else:
+            frame_bytes = None
+        result = self.system.elysia.look_around(
+            question, camera_index=idx, frame_bytes=frame_bytes
+        )
+        prompt_label = f"看看外面：{question}" if question else "看看外面的景象"
+        message_id, reply_id = self.system.conversation.record_display_turn(
+            prompt_label, result
+        )
+        return 200, {
+            "message_id": message_id,
+            "reply_id": reply_id,
+            "reply": result["reply"],
+            "description": result["description"],
+            "backend": result["backend"],
+            "model": result["model"],
+            "fallback": result["fallback"],
+            "width": result["width"],
+            "height": result["height"],
+            "presentation": self._presentation(
+                expression=result["reply"], action="speaking",
+                interaction="chatting",
+            ),
+        }
+
+    def handle_vision_watch_status(self) -> tuple[int, dict]:
+        return 200, self.system.elysia.vision_watch_status()
+
+    def handle_vision_watch_start(self, data: dict) -> tuple[int, dict]:
+        camera_index = data.get("camera_index")
+        max_minutes = data.get("max_minutes")
+        if isinstance(camera_index, bool):
+            raise ValueError("camera_index 不能为布尔值")
+        if isinstance(max_minutes, bool):
+            raise ValueError("max_minutes 不能为布尔值")
+        idx = int(camera_index) if camera_index is not None else None
+        if idx is not None and idx < 0:
+            raise ValueError("camera_index 不能为负数")
+        max_cap = max(1, int(getattr(self.system.settings, "vision_watch_max_minutes", 30)))
+        mins = max(1, min(int(max_minutes), max_cap)) if max_minutes is not None else None
+
+        def _on_share(reply_text: str, _res: Any) -> None:
+            self._broadcast_ws({
+                "type": "proactive",
+                "kind": "vision_watch",
+                "reply": reply_text,
+                "message": reply_text,
+                "presentation": self._presentation(
+                    expression=reply_text, action="speaking", interaction="chatting"
+                ),
+            })
+
+        status = self.system.elysia.start_vision_watch(
+            camera_index=idx, max_minutes=mins, on_share=_on_share
+        )
+        return 200, status
+
+    def handle_vision_watch_stop(self, data: dict) -> tuple[int, dict]:
+        reason = str(data.get("reason", "user_requested")).strip() or "user_requested"
+        return 200, self.system.elysia.stop_vision_watch(reason=reason)
+
+    def handle_vision_watch_preview(self) -> tuple[int, dict]:
+        jpeg = self.system.elysia.vision_preview_jpeg()
+        if not jpeg:
+            return 200, {"available": False, "image_base64": None}
+        return 200, {
+            "available": True,
+            "image_base64": base64.b64encode(jpeg).decode("ascii"),
         }
 
     def _load_link_proposal_secret(self) -> str:
@@ -883,6 +1127,80 @@ class ElysiaHTTPServer:
             response["expires_at"] = expires_at
         return 200, response
 
+    def handle_group_memory(self, operation: str, data: dict) -> tuple[int, dict]:
+        fusion = self.system.memory_fusion
+        empty = {"group_memory": [], "owner_public_profile": [], "halted": False}
+        if fusion is None or not self.system.settings.memory_fusion_enabled:
+            return 200, empty if operation == "context" else {"changed": False}
+        group, user = data.get("group_id"), data.get("user_id")
+        value = data.get("query" if operation == "context" else "text")
+        if (
+            type(group) not in {int, str} or type(user) not in {int, str}
+            or not isinstance(value, str) or len(value) > 4000
+        ):
+            return 400, {"error": "群记忆请求格式无效"}
+        try:
+            if operation == "context":
+                query = GroupMaterialManager.sanitize_explicit_text(value) if value.strip() else ""
+                result = fusion.retrieve_for_group(group, user, query)
+                if fusion.group_retrieval_halted(group):
+                    return 200, empty | {"halted": True}
+                return 200, {
+                    "halted": False,
+                    "group_memory": [
+                        {"category": hit.semantic_type, "text": hit.content[:240]}
+                        for hit in result["group_memory"]
+                    ],
+                    "owner_public_profile": [
+                        {"category": item["category"], "text": item["public_statement"]}
+                        for item in result["owner_public_profile"]
+                    ],
+                }
+            actions = GroupMemoryActions(fusion.group_store, group)
+            if operation == "observe":
+                if is_group_memory_command(value) or not value.strip():
+                    return 200, {"changed": False}
+                name = data.get("display_name", "")
+                if not isinstance(name, str) or len(name) > 128:
+                    return 400, {"error": "群记忆显示名格式无效"}
+                name = GroupMaterialManager.sanitize_explicit_text(name) if name.strip() else ""
+                text = GroupMaterialManager.sanitize_explicit_text(value)
+                return 200, {"changed": actions.observe(user, text, display_name=name)}
+            admin = data.get("admin") is True  # Attested by the authenticated Bridge.
+            if value == RETRACT_ALL and not admin:
+                return 403, {"error": "群记忆全部撤回需要群管理权限"}
+            if value.startswith((CORRECT + " ", CORRECT + "：", CORRECT + ":")):
+                claim = GroupMaterialManager.sanitize_explicit_text(value[len(CORRECT):].lstrip(" ：:"))
+                value = f"{CORRECT}：{claim}"
+            return 200, {"changed": actions.command(user, value, admin=admin)}
+        except ScopeBoundaryViolationError:
+            return 200, empty | {"halted": True}
+        except (GroupMemoryError, GroupMaterialError):
+            return 400, {"error": "群记忆请求未通过校验"}
+
+    def handle_public_safe(self, method: str, path: str, data: dict) -> tuple[int, dict]:
+        profiles = self.system.public_safe_profiles
+        if profiles is None or not self.system.settings.memory_fusion_enabled:
+            return 503, {"error": "公开默契未启用"}
+        if method == "GET":
+            return 200, {"profiles": profiles.list()}
+        profile_id = data.get("profile_id")
+        if profile_id is not None and (not isinstance(profile_id, str) or not profile_id.strip()):
+            return 400, {"error": "公开默契 ID 无效"}
+        if path.endswith("/revoke"):
+            if not profile_id and data.get("all") is not True:
+                return 400, {"error": "请指定公开默契 ID 或显式撤回全部"}
+            return 200, {"revoked": profiles.revoke(profile_id)}
+        if profile_id:
+            return 200, {"profile": profiles.approve(profile_id)}
+        source_id = data.get("source_memory_id")
+        if source_id is not None and (not isinstance(source_id, str) or not source_id.strip()):
+            return 400, {"error": "源记忆 ID 无效"}
+        return 200, {"profile": profiles.add(
+            data.get("public_statement", ""), category=data.get("category", "PUBLIC_PREFERENCE"),
+            source_memory_id=source_id, approval_source="admin_api",
+        )}
+
     def handle_group_material_ingest(self, data: dict) -> tuple[int, dict]:
         if set(data) != {"group_id", "message_id", "text"}:
             return 400, {"error": "内部投递字段无效"}
@@ -1061,6 +1379,19 @@ class ElysiaHTTPServer:
                 except (OSError, ValueError):
                     self._ws_sessions.pop(handler, None)
 
+    def _broadcast_ws(self, payload: dict[str, Any]) -> None:
+        """向所有已连接的前端 WebSocket 会话广播消息。"""
+        with self._ws_connections_lock:
+            handlers = list(self._ws_connections)
+        for handler in handlers:
+            try:
+                self._ws_send_json(handler, payload)
+            except (OSError, ValueError):
+                with self._ws_connections_lock:
+                    self._ws_connections.discard(handler)
+                with self._ws_sessions_lock:
+                    self._ws_sessions.pop(handler, None)
+
     def _on_proactive_message(self, event) -> None:
         """她主动说话：推给所有在线前端（已由心跳写入对话历史，离线也不丢）。"""
         content = str(event.payload.get("content") or "")
@@ -1084,14 +1415,21 @@ class ElysiaHTTPServer:
                 expression=content, action="speaking", interaction="chatting",
             ),
         }
-        with self._ws_connections_lock:
-            handlers = list(self._ws_connections)
+        scoped = event.payload.get("conversation_id") == "default"
+        if scoped:
+            handlers = self._private_frontend_handlers()
+        else:
+            with self._ws_connections_lock:
+                handlers = list(self._ws_connections)
         for handler in handlers:
             try:
                 self._ws_send_json(handler, payload)
             except (OSError, ValueError):
                 with self._ws_connections_lock:
                     self._ws_connections.discard(handler)
+                if scoped:
+                    with self._ws_sessions_lock:
+                        self._ws_sessions.pop(handler, None)
 
     # ---- 鉴权与 WebSocket ---------------------------------------------
 
@@ -1122,13 +1460,15 @@ class ElysiaHTTPServer:
             provided = (query.get("token") or [""])[0]
         return provided
 
-    def _authorized(self, handler: BaseHTTPRequestHandler) -> bool:
+    def _authorized(self, handler: BaseHTTPRequestHandler, *, require_header: bool = False) -> bool:
         """token 鉴权；未配置 api_token 时放行（仍只监听回环地址）。"""
         if not self.api_token:
-            return True
-        return hmac.compare_digest(self._provided_token(handler), self.api_token)
+            return not require_header
+        return hmac.compare_digest(
+            self._provided_token(handler, allow_query=not require_header), self.api_token,
+        )
 
-    def _ingest_authorized(self, handler: BaseHTTPRequestHandler) -> bool:
+    def _ingest_authorized(self, handler: BaseHTTPRequestHandler, *, memory_route: bool = False) -> bool:
         token = self.system.settings.qq_group_ingest_token
         if len(token) < 16:
             return False
@@ -1136,7 +1476,15 @@ class ElysiaHTTPServer:
             loopback = ipaddress.ip_address(handler.client_address[0]).is_loopback
         except ValueError:
             loopback = False
-        return loopback and hmac.compare_digest(self._provided_token(handler), token)
+        if memory_route:
+            loopback = handler.client_address[0] in {"127.0.0.1", "::1"}
+        return loopback and hmac.compare_digest(self._provided_token(handler, allow_query=not memory_route), token)
+
+    def _public_safe_authorized(self, handler: BaseHTTPRequestHandler) -> bool:
+        if handler.client_address[0] not in {"127.0.0.1", "::1"}:
+            return False
+        provided = self._provided_token(handler, allow_query=False)
+        return bool(self.api_token and hmac.compare_digest(provided, self.api_token)) or self._review_authorized(handler)
 
     def _review_authorized(self, handler: BaseHTTPRequestHandler) -> bool:
         token = self.system.settings.qq_group_review_token
@@ -1313,6 +1661,9 @@ class ElysiaHTTPServer:
         self._ws_send_json(handler, {"type": "ready", "service": "elysia-ws"})
         with self._ws_connections_lock:
             self._ws_connections.add(handler)
+        if self.system.autonomy is not None:
+            with self._ws_sessions_lock:
+                self._ws_sessions[handler] = "default"
         # 连接/断开留痕：排查时能看到客户端何时在线、何时掉线
         print(f"[ws] 已连接 {handler.client_address[0]}:{handler.client_address[1]}",
               flush=True)
@@ -1453,17 +1804,27 @@ class ElysiaHTTPServer:
                     raise RequestBodyError("请求体必须是 JSON 对象")
                 return data
 
-            def _send(self, code: int, payload: dict) -> None:
+            def _send(self, code: int, payload: dict, *, no_store: bool = False) -> None:
                 body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
+                if self.close_connection:
+                    self.send_header("Connection", "close")
+                if no_store:
+                    self.send_header("Cache-Control", "no-store")
                 origin = self._cors_origin()
                 if origin:
                     self.send_header("Access-Control-Allow-Origin", origin)
                     self.send_header("Vary", "Origin")
                 self.end_headers()
                 self.wfile.write(body)
+                self.wfile.flush()
+                if self.close_connection:
+                    try:
+                        self.connection.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
 
             def do_OPTIONS(self) -> None:  # noqa: N802（浏览器 CORS 预检，免鉴权）
                 if not outer._request_allowed(self):
@@ -1486,23 +1847,37 @@ class ElysiaHTTPServer:
             def _dispatch(self, method: str) -> None:
                 parsed = urlparse(self.path)
                 route = (method, parsed.path)
+                self_update_route = parsed.path == SELF_UPDATE_RUNS_PATH or parsed.path.startswith(
+                    SELF_UPDATE_RUNS_PATH + "/"
+                )
                 if not outer._request_allowed(self):
                     self._send(403, {"error": "请求 Host 或 Origin 不受信任"})
                     return
                 # 内部投递与人工审阅分别使用独立凭据，不能复用普通 API token。
                 internal_ingest = route == ("POST", "/internal/qq-group/materials")
+                memory_operation = GROUP_MEMORY_ROUTES.get(parsed.path) if method == "POST" else None
+                public_safe = route in PUBLIC_SAFE_ROUTES
                 review_route = parsed.path.startswith("/admin/qq-group/")
-                if review_route:
+                if public_safe:
+                    if not outer._public_safe_authorized(self):
+                        self.close_connection = True
+                        self._send(401, {"error": "公开默契管理需要回环请求和管理凭据"})
+                        return
+                elif review_route:
                     if not outer._review_authorized(self):
                         self.close_connection = True
                         self._send(401, {"error": "未授权：群审阅凭据无效"})
                         return
-                elif internal_ingest:
-                    if not outer._ingest_authorized(self):
+                elif internal_ingest or memory_operation:
+                    authorized = (outer._ingest_authorized(self, memory_route=True)
+                                  if memory_operation else outer._ingest_authorized(self))
+                    if not authorized:
                         self.close_connection = True
                         self._send(401, {"error": "未授权：群材料投递凭据无效"})
                         return
-                elif parsed.path != "/health" and not outer._authorized(self):
+                elif parsed.path != "/health" and not outer._authorized(
+                    self, require_header=self_update_route,
+                ):
                     self.close_connection = True
                     self._send(401, {"error": "未授权：缺少或错误的认证 token"})
                     return
@@ -1519,8 +1894,47 @@ class ElysiaHTTPServer:
                         code, payload = outer.handle_health()
                     elif route == ("GET", "/status"):
                         code, payload = outer.handle_status()
+                    elif route == ("GET", SELF_UPDATE_RUNS_PATH):
+                        code, payload = outer.handle_self_update_runs()
+                    elif self_update_route:
+                        if method == "GET":
+                            code, payload = outer.handle_self_update_runs(parsed.path[len(SELF_UPDATE_RUNS_PATH) + 1:])
+                        else:
+                            code, payload = 404, {"error": "未知路由"}
+                    elif route == ("GET", "/runtime/autonomy") and outer.system.autonomy is not None:
+                        code, payload = 200, outer.system.autonomy.status()
+                    elif route == ("GET", "/runtime/autonomy/report") and outer.system.autonomy is not None:
+                        hours = (parse_qs(parsed.query).get("hours") or ["24"])[0]
+                        if hours not in {"24", "168"}:
+                            code, payload = 400, {"error": "hours 必须为 24 或 168"}
+                        else:
+                            code, payload = 200, outer.system.autonomy.report(int(hours))
+                    elif route in {("POST", "/runtime/autonomy/stop"), ("POST", "/runtime/autonomy/resume")} \
+                            and outer.system.autonomy is not None:
+                        if not ipaddress.ip_address(self.client_address[0]).is_loopback:
+                            code, payload = 403, {"error": "调度控制只允许回环请求"}
+                        elif not outer.api_token or not hmac.compare_digest(
+                            outer._provided_token(self, allow_query=False), outer.api_token,
+                        ):
+                            code, payload = 401, {"error": "调度控制需要认证请求头"}
+                        else:
+                            self._read_json_body(1024)
+                            if parsed.path.endswith("/stop"):
+                                code, payload = 200, outer.system.autonomy.stop(outer._private_frontend_connected())
+                            else:
+                                code, payload = 200, outer.system.autonomy.resume()
                     elif route == ("GET", "/presentation"):
                         code, payload = outer.handle_presentation()
+                    elif route == ("GET", "/api/sleep/status"):
+                        code, payload = outer.handle_sleep_status()
+                    elif route == ("GET", "/api/dreams"):
+                        qs = parse_qs(parsed.query)
+                        limit = outer._parse_limit((qs.get("limit") or ["10"])[0], 10)
+                        code, payload = outer.handle_dreams(limit)
+                    elif route == ("POST", "/api/sleep/consider"):
+                        code, payload = outer.handle_sleep_consider(self._read_json_body(2048))
+                    elif route == ("POST", "/api/sleep/wake"):
+                        code, payload = outer.handle_sleep_wake(self._read_json_body(2048))
                     elif route == ("GET", "/memories"):
                         qs = parse_qs(parsed.query)
                         query = (qs.get("query") or [""])[0]
@@ -1528,7 +1942,11 @@ class ElysiaHTTPServer:
                             code, payload = 400, {"error": "缺少 query 参数"}
                         else:
                             limit = outer._parse_limit((qs.get("limit") or ["5"])[0], 5)
-                            code, payload = outer.handle_memories(query, limit)
+                            include_meta = (qs.get("include_meta") or ["0"])[0] == "1"
+                            if include_meta:
+                                code, payload = outer.handle_memories(query, limit, include_meta=True)
+                            else:
+                                code, payload = outer.handle_memories(query, limit)
                     elif route == ("GET", "/history"):
                         qs = parse_qs(parsed.query, keep_blank_values=True)
                         limit = outer._parse_limit((qs.get("limit") or ["20"])[0], 20)
@@ -1582,6 +2000,11 @@ class ElysiaHTTPServer:
                             code, payload = 403, {"error": "private bridge trace requires loopback"}
                         else:
                             code, payload = outer.handle_private_bridge_trace(self._read_json_body(2048))
+                    elif route == ("POST", "/internal/qq-private/unsupported"):
+                        if not ipaddress.ip_address(self.client_address[0]).is_loopback:
+                            code, payload = 403, {"error": "private unsupported marker requires loopback"}
+                        else:
+                            code, payload = outer.handle_private_unsupported(self._read_json_body(2048))
                     elif route == ("POST", "/video/analyze"):
                         if not ipaddress.ip_address(self.client_address[0]).is_loopback:
                             self.close_connection = True
@@ -1592,6 +2015,36 @@ class ElysiaHTTPServer:
                             str(data.get("path", "")),
                             str(data.get("question", "")),
                         )
+                    elif route[1].startswith("/vision/"):
+                        if not ipaddress.ip_address(self.client_address[0]).is_loopback:
+                            self.close_connection = True
+                            self._send(403, {"error": "摄像头视觉接口仅允许本机回环访问"}, no_store=True)
+                            return
+                        if route == ("GET", "/vision/devices"):
+                            code, payload = outer.handle_vision_devices()
+                        elif route == ("POST", "/vision/snapshot"):
+                            data = self._read_json_body(2_097_152)
+                            code, payload = outer.handle_vision_snapshot(data)
+                        elif route == ("GET", "/vision/watch/status"):
+                            code, payload = outer.handle_vision_watch_status()
+                        elif route == ("POST", "/vision/watch/start"):
+                            data = self._read_json_body(8192)
+                            code, payload = outer.handle_vision_watch_start(data)
+                        elif route == ("POST", "/vision/watch/stop"):
+                            data = self._read_json_body(8192)
+                            code, payload = outer.handle_vision_watch_stop(data)
+                        elif route == ("GET", "/vision/watch/preview"):
+                            code, payload = outer.handle_vision_watch_preview()
+                        else:
+                            code, payload = 404, {"error": f"未知路由 {method} {parsed.path}"}
+                        self._send(code, payload, no_store=True)
+                        return
+                    elif memory_operation:
+                        code, payload = outer.handle_group_memory(memory_operation, self._read_json_body(16384))
+                    elif public_safe:
+                        code, payload = outer.handle_public_safe(
+                            method, parsed.path, self._read_json_body(8192) if method == "POST" else {},
+                        )
                     elif internal_ingest:
                         data = self._read_json_body(16384)
                         code, payload = outer.handle_group_material_ingest(data)
@@ -1599,8 +2052,17 @@ class ElysiaHTTPServer:
                         data = self._read_json_body(8192)
                         code, payload = outer.handle_link_audit(data)
                     elif route == ("POST", "/shutdown"):
+                        if not ipaddress.ip_address(self.client_address[0]).is_loopback:
+                            self.close_connection = True
+                            self._send(403, {"error": "shutdown 仅允许本机回环访问"})
+                            return
                         data = self._read_json_body(16384)
-                        if outer.shutdown_token and data.get("token") == outer.shutdown_token:
+                        token = data.get("token")
+                        if (
+                            outer.shutdown_token
+                            and isinstance(token, str)
+                            and hmac.compare_digest(token, outer.shutdown_token)
+                        ):
                             code, payload = 200, {"ok": True, "note": "正在停止"}
                             self.close_connection = True
                             try:
@@ -1612,7 +2074,7 @@ class ElysiaHTTPServer:
                             code, payload = 403, {"error": "shutdown 未启用或 token 错误"}
                     else:
                         code, payload = 404, {"error": f"未知路由 {method} {parsed.path}"}
-                except (VideoProcessingError, json.JSONDecodeError, RequestBodyError, ValueError) as exc:
+                except (VideoProcessingError, CameraCaptureError, VisionError, json.JSONDecodeError, RequestBodyError, ValueError) as exc:
                     code, payload = (413 if isinstance(exc, RequestBodyTooLarge) else 400), {"error": str(exc)}
                 except (VersionConflict, InvalidTransition) as exc:
                     code, payload = 409, {"error": str(exc)}
@@ -1626,7 +2088,9 @@ class ElysiaHTTPServer:
                     code, payload = 400, {"error": str(exc)}
                 except Exception as exc:  # 统一错误出口：给消息不给堆栈
                     code, payload = 500, {"error": f"{type(exc).__name__}: {exc}"}
-                self._send(code, payload)
+                if self_update_route and code >= 500:
+                    payload = {"error": "无法读取自更新运行"}
+                self._send(code, payload, no_store=self_update_route)
 
             def do_GET(self) -> None:  # noqa: N802（http.server 命名约定）
                 if (self.headers.get("Upgrade", "") or "").lower() == "websocket":
@@ -1672,6 +2136,10 @@ class ElysiaHTTPServer:
                 jobs.append("记忆衰减")
             if self.system.settings.heartbeat_research_interval_seconds > 0:
                 jobs.append("自主研究")
+            if self.system.settings.heartbeat_sleep_interval_seconds > 0:
+                jobs.append("自主睡眠评估")
+            if self.system.settings.heartbeat_dream_echo_interval_seconds > 0:
+                jobs.append("梦境回声衰减")
             if (self.system.settings.proactive_enabled
                     and self.system.settings.proactive_interval_seconds > 0):
                 jobs.append("主动交流")
@@ -1697,10 +2165,20 @@ class ElysiaHTTPServer:
         self._close(serving=True)
 
     def _close(self, *, serving: bool) -> None:
+        current_ident = threading.get_ident()
         with self._shutdown_lock:
             if self._shutdown_started:
-                return
-            self._shutdown_started = True
+                owner_ident = getattr(self, "_shutdown_thread_ident", None)
+                should_wait = owner_ident is not None and owner_ident != current_ident
+            else:
+                self._shutdown_started = True
+                self._shutdown_thread_ident = current_ident
+                should_wait = False
+        if should_wait:
+            self._shutdown_complete.wait()
+            return
+        if self._shutdown_thread_ident != current_ident:
+            return
 
         deadline = time.monotonic() + HTTP_SHUTDOWN_TIMEOUT_SECONDS
         pending = []
@@ -1717,6 +2195,7 @@ class ElysiaHTTPServer:
                     handler.connection.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
+            self._http.shutdown_active_sockets()
             pending = self._http.server_close(
                 timeout=max(0.0, deadline - time.monotonic())
             )

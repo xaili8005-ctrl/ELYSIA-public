@@ -20,6 +20,14 @@ class ApiClient extends ApiClientBase {
   Future<Map<String, dynamic>> status() => _request('GET', '/status');
 
   @override
+  Future<Map<String, dynamic>> selfUpdateRuns() =>
+      _request('GET', '/self-update/runs');
+
+  @override
+  Future<Map<String, dynamic>> selfUpdateRun(String runId) =>
+      _request('GET', '/self-update/runs/$runId');
+
+  @override
   Future<Map<String, dynamic>> memories(String query, {int limit = 5}) =>
       _request(
         'GET',
@@ -46,6 +54,37 @@ class ApiClient extends ApiClientBase {
       );
 
   @override
+  Future<Map<String, dynamic>> visionSnapshot({String question = ''}) =>
+      _request(
+        'POST',
+        '/vision/snapshot',
+        body: <String, dynamic>{'question': question},
+        timeout: const Duration(minutes: 3),
+      );
+
+  @override
+  Future<Map<String, dynamic>> visionWatchStatus() =>
+      _request('GET', '/vision/watch/status');
+
+  @override
+  Future<Map<String, dynamic>> visionWatchStart({int? maxMinutes}) =>
+      _request(
+        'POST',
+        '/vision/watch/start',
+        body: <String, dynamic>{
+          if (maxMinutes != null) 'max_minutes': maxMinutes,
+        },
+      );
+
+  @override
+  Future<Map<String, dynamic>> visionWatchStop() =>
+      _request('POST', '/vision/watch/stop', body: const <String, dynamic>{});
+
+  @override
+  Future<Map<String, dynamic>> visionWatchPreview() =>
+      _request('GET', '/vision/watch/preview');
+
+  @override
   Future<Map<String, dynamic>> auditLinkOpen(Map<String, dynamic> payload) =>
       _request('POST', '/links/audit', body: payload);
 
@@ -59,8 +98,8 @@ class ApiClient extends ApiClientBase {
     Map<String, dynamic>? body,
     Duration timeout = _timeout,
   }) async {
-    final uri = config.httpUri(path, query ?? const <String, String>{});
     try {
+      final uri = config.httpUri(path, query ?? const <String, String>{});
       final request = await _client.openUrl(method, uri).timeout(timeout);
       config.authHeaders.forEach((String key, String value) {
         request.headers.set(key, value);
@@ -76,6 +115,18 @@ class ApiClient extends ApiClientBase {
           await response.transform(utf8.decoder).join().timeout(timeout);
 
       Map<String, dynamic> decoded = const <String, dynamic>{};
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        if (text.isNotEmpty) {
+          try {
+            final raw = jsonDecode(text);
+            if (raw is Map<String, dynamic>) {
+              decoded = raw;
+            }
+          } catch (_) {}
+        }
+        final message = decoded['error']?.toString() ?? '请求失败';
+        throw ApiException(message, statusCode: response.statusCode);
+      }
       if (text.isNotEmpty) {
         final raw = jsonDecode(text);
         if (raw is Map<String, dynamic>) {
@@ -84,19 +135,15 @@ class ApiClient extends ApiClientBase {
           throw ApiException('响应不是 JSON 对象');
         }
       }
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        final message = decoded['error']?.toString() ?? '请求失败';
-        throw ApiException(message, statusCode: response.statusCode);
-      }
       return decoded;
+    } on FormatException catch (error) {
+      throw ApiException('请求地址或响应格式无效：${error.message}');
     } on TimeoutException {
       throw ApiException('请求超时（${timeout.inSeconds} 秒）');
     } on SocketException catch (error) {
       throw ApiException('无法连接到 ${config.httpAuthority}：${error.message}');
     } on HttpException catch (error) {
       throw ApiException('HTTP 异常：${error.message}');
-    } on FormatException {
-      throw ApiException('响应不是合法 JSON');
     }
   }
 }

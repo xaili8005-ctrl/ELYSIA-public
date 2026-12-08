@@ -60,11 +60,13 @@ class _GroupReviewScreenState extends State<GroupReviewScreen> {
     if (host.toLowerCase() != 'localhost' && !(address?.isLoopback ?? false)) {
       throw _ReviewException('审阅 token 只能发送到本机回环地址');
     }
+    final parsed = Uri.parse(path);
     return Uri(
       scheme: _config.useTls ? 'https' : 'http',
       host: host,
       port: _config.port,
-      path: path,
+      path: parsed.path,
+      query: parsed.hasQuery ? parsed.query : null,
     );
   }
 
@@ -88,8 +90,10 @@ class _GroupReviewScreenState extends State<GroupReviewScreen> {
       'Bearer ${_token.text.trim()}',
     );
     if (body != null) {
+      final bytes = utf8.encode(jsonEncode(body));
       request.headers.contentType = ContentType.json;
-      request.write(jsonEncode(body));
+      request.contentLength = bytes.length;
+      request.add(bytes);
     }
     final response = await request.close().timeout(const Duration(seconds: 20));
     final text = await response.transform(utf8.decoder).join().timeout(
@@ -435,6 +439,13 @@ class _GroupReviewScreenState extends State<GroupReviewScreen> {
         _failReviewAction(operation.tab, operation.generation, error);
       }
     } finally {
+      groupId.dispose();
+      noticeVersion.dispose();
+      noticeText.dispose();
+      announced.dispose();
+      objection.dispose();
+      withdrawal.dispose();
+      authorized.dispose();
       if (operation != null) {
         _finishReviewAction(operation.tab, operation.generation);
       }

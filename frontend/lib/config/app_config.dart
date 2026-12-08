@@ -56,9 +56,13 @@ class AppConfig extends ChangeNotifier {
   String get httpAuthority => '$host:$port';
 
   String get wsUrl {
-    final query =
-        token.isEmpty ? '' : '?token=${Uri.encodeQueryComponent(token)}';
-    return '${useTls ? 'wss' : 'ws'}://$httpAuthority/ws$query';
+    return Uri(
+      scheme: useTls ? 'wss' : 'ws',
+      host: host.replaceAll(RegExp(r'^\[|\]$'), ''),
+      port: port,
+      path: '/ws',
+      queryParameters: token.isEmpty ? null : <String, String>{'token': token},
+    ).toString();
   }
 
   Uri httpUri(

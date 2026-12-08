@@ -6,3 +6,4 @@
 # httpx>=0.27           # 替换 urllib 模型调用
 imageio-ffmpeg>=0.5.1   # 随包提供 FFmpeg，用于本地视频关键帧与音轨提取
 Pillow>=12.2            # QQ 图片校验、缩放和剥离元数据
+opencv-python-headless>=4.10  # 笔记本前置摄像头采集（Windows CAP_DSHOW / 持续观察）

@@ -15,6 +15,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+EMOTION_HALF_LIFE_SECONDS = 6 * 3600
+PROMPT_MEMORY_MAX_CHARS = 10000
+PROMPT_MEMORY_ITEM_MAX_CHARS = 2000
 
 
 def _parse_dotenv_value(raw_value: str) -> tuple[str, bool]:
@@ -73,7 +76,7 @@ def _parse_dotenv_value(raw_value: str) -> tuple[str, bool]:
     return "".join(decoded), True
 
 
-def load_dotenv(path: Path | None = None) -> None:
+def load_dotenv(path: Path | None = None, *, keys: set[str] | None = None) -> None:
     """极简 .env 读取器，避免引入额外依赖。
 
     已存在的环境变量优先，不会被 .env 覆盖。
@@ -89,7 +92,7 @@ def load_dotenv(path: Path | None = None) -> None:
             line = line[7:].lstrip()
         key, value = line.split("=", 1)
         key = key.strip()
-        if not key or key in os.environ:
+        if not key or key in os.environ or (keys is not None and key not in keys):
             continue
         parsed, expand = _parse_dotenv_value(value)
         if expand:
@@ -158,6 +161,8 @@ class Settings:
     context_filter_enabled: bool = False
     context_filter_max_items: int = 4
     context_filter_max_chars: int = 6000
+    prompt_memory_max_chars: int = PROMPT_MEMORY_MAX_CHARS
+    prompt_memory_item_max_chars: int = PROMPT_MEMORY_ITEM_MAX_CHARS
     profile_chat_enabled: bool = False
     profile_translation_enabled: bool = False
     profile_proofreading_enabled: bool = False
@@ -210,10 +215,24 @@ class Settings:
     memory_half_life_days: float = 30.0
     memory_stability_multiplier: float = 1.0
 
+    # Reserved defaults for the staged memory rollout.
+    memory_m02_v2_readonly: bool = False
+    memory_m02_shadow_conversations: tuple[str, ...] = ()
+    memory_canary_funnel_enabled: bool = False
+    memory_canary_hash_key: str = field(default="", repr=False)
+    memory_scene_isolation_enabled: bool = False
+    memory_async_distill_enabled: bool = False
+    memory_archive_sync_enabled: bool = False
+
     # 睡眠与梦境
     dream_enabled: bool = True
     default_sleep_minutes: int = 90
     dream_echo_half_life_hours: float = 18.0
+    sleep_auto_dry_run: bool = False
+    sleep_min_idle_seconds: int = 1800
+    sleep_min_interval_hours: float = 6.0
+    sleep_daily_max: int = 2
+    sleep_window: str = ""
 
     # 交互
     proactive_enabled: bool = False
@@ -230,14 +249,37 @@ class Settings:
         "emotion", "progress", "will",
     )
 
+    # 摄像头视觉感知
+    vision_enabled: bool = True
+    vision_backend: str = "local_vlm_hybrid"  # local_vlm_hybrid | cloud_direct | local_vlm_only
+    vision_camera_index: int = 0
+    vision_ollama_base_url: str = "http://127.0.0.1:11434"
+    vision_ollama_model: str = "qwen2.5vl:3b"
+    vision_ollama_keep_alive: str = "2m"
+    vision_ollama_timeout: float = 120.0
+    vision_max_side: int = 768
+    vision_jpeg_quality: int = 78
+    vision_warmup_frames: int = 8
+    vision_watch_interval_seconds: float = 4.0
+    vision_watch_cooldown_seconds: float = 180.0
+    vision_watch_max_minutes: int = 30
+    vision_watch_dhash_threshold: int = 6
+    vision_watch_mse_threshold: float = 180.0
+
     # 心跳（常驻调度循环）：让主体在无人对话时也按节拍运转
     heartbeat_enabled: bool = False
+    autonomous_scheduler_enabled: bool = False
     heartbeat_tick_seconds: int = 30
     # 记忆自动衰减间隔（秒）；0 = 不自动衰减（衰减会让短时记忆被自然清理，建议先备份再开）
     heartbeat_decay_interval_seconds: int = 0
+    heartbeat_emotion_decay_interval_seconds: int = 1800
+    emotion_half_life_seconds: int = EMOTION_HALF_LIFE_SECONDS
     # 自主研究间隔（秒）；0 = 关闭。只会研究你用 /research-topic 加入候选的公开主题，
     # 睡眠/压力/每日预算/并发上限等闸仍在 research_cycle 内生效
     heartbeat_research_interval_seconds: int = 0
+    # 自主睡眠评估与梦境回声衰减间隔（秒）；0 = 关闭
+    heartbeat_sleep_interval_seconds: int = 0
+    heartbeat_dream_echo_interval_seconds: int = 0
 
     # QQ 群显式学习材料：总开关与每群策略双重默认关闭
     qq_group_learning_enabled: bool = False
@@ -250,6 +292,10 @@ class Settings:
     qq_group_draft_ttl_seconds: int = 604800
     qq_group_task_ttl_seconds: int = 900
     qq_group_tombstone_ttl_seconds: int = 7776000
+    memory_fusion_enabled: bool = False
+    qq_group_memory_id_key: str = field(default="", repr=False)
+    qq_owner_person_key: str = ""
+    public_safe_auto_activate: bool = False
 
     # 运行
     offline: bool = False
@@ -261,6 +307,17 @@ class Settings:
     @classmethod
     def from_env(cls) -> "Settings":
         listener_host, listener_port = http_listener_config()
+        memory_id_key = (os.getenv("DH_QQ_GROUP_MEMORY_ID_KEY", "").strip()
+                         or os.getenv("ELYSIA_QQ_GROUP_MEMORY_ID_KEY", "").strip())
+        owner_person_key = os.getenv("DH_QQ_OWNER_PERSON_KEY", "").strip()
+        owner_raw_id = os.getenv("DH_QQ_OWNER_RAW_ID", "").strip()
+        if not owner_person_key and owner_raw_id and len(memory_id_key) >= 16:
+            from memory.group_memory import GroupMemoryError, derive_person_key
+
+            try:
+                owner_person_key = derive_person_key(owner_raw_id, memory_id_key)
+            except GroupMemoryError:
+                pass  # Invalid identity leaves owner-only paths closed.
         data_dir = Path(os.getenv("DH_DATA_DIR", str(BASE_DIR / "data"))).expanduser()
         logs_dir = Path(os.getenv("DH_LOGS_DIR", str(BASE_DIR / "logs"))).expanduser()
         db_path = Path(
@@ -294,6 +351,8 @@ class Settings:
             context_filter_enabled=_env_bool("DH_CONTEXT_FILTER_ENABLED", False),
             context_filter_max_items=_env_int("DH_CONTEXT_FILTER_MAX_ITEMS", 4),
             context_filter_max_chars=_env_int("DH_CONTEXT_FILTER_MAX_CHARS", 6000),
+            prompt_memory_max_chars=_env_int("DH_PROMPT_MEMORY_MAX_CHARS", PROMPT_MEMORY_MAX_CHARS),
+            prompt_memory_item_max_chars=_env_int("DH_PROMPT_MEMORY_ITEM_MAX_CHARS", PROMPT_MEMORY_ITEM_MAX_CHARS),
             profile_chat_enabled=_env_bool("DH_PROFILE_CHAT_ENABLED", False),
             profile_translation_enabled=_env_bool("DH_PROFILE_TRANSLATION_ENABLED", False),
             profile_proofreading_enabled=_env_bool("DH_PROFILE_PROOFREADING_ENABLED", False),
@@ -374,6 +433,11 @@ class Settings:
             dream_echo_half_life_hours=_env_float(
                 "DH_DREAM_ECHO_HALF_LIFE_HOURS", 18.0
             ),
+            sleep_auto_dry_run=_env_bool("DH_SLEEP_AUTO_DRY_RUN", False),
+            sleep_min_idle_seconds=_env_int("DH_SLEEP_MIN_IDLE_SECONDS", 1800),
+            sleep_min_interval_hours=_env_float("DH_SLEEP_MIN_INTERVAL_HOURS", 6.0),
+            sleep_daily_max=_env_int("DH_SLEEP_DAILY_MAX", 2),
+            sleep_window=os.getenv("DH_SLEEP_WINDOW", "").strip(),
             proactive_enabled=_env_bool("DH_PROACTIVE_ENABLED", False),
             ask_subject_consent=_env_bool("DH_ASK_SUBJECT_CONSENT", False),
             proactive_interval_seconds=_env_int("DH_PROACTIVE_INTERVAL_SECONDS", 0),
@@ -392,17 +456,40 @@ class Settings:
                 if k.strip()
             ),
             heartbeat_enabled=_env_bool("DH_HEARTBEAT_ENABLED", False),
+            autonomous_scheduler_enabled=_env_bool("DH_AUTONOMOUS_SCHEDULER_ENABLED", False),
             heartbeat_tick_seconds=_env_int("DH_HEARTBEAT_TICK_SECONDS", 30),
             heartbeat_decay_interval_seconds=_env_int(
                 "DH_HEARTBEAT_DECAY_INTERVAL_SECONDS", 0
             ),
+            heartbeat_emotion_decay_interval_seconds=_env_int(
+                "DH_HEARTBEAT_EMOTION_DECAY_INTERVAL_SECONDS", 1800
+            ),
+            emotion_half_life_seconds=_env_int("DH_EMOTION_HALF_LIFE_SECONDS", EMOTION_HALF_LIFE_SECONDS),
             heartbeat_research_interval_seconds=_env_int(
                 "DH_HEARTBEAT_RESEARCH_INTERVAL_SECONDS", 0
+            ),
+            heartbeat_sleep_interval_seconds=_env_int(
+                "DH_HEARTBEAT_SLEEP_INTERVAL_SECONDS", 0
+            ),
+            heartbeat_dream_echo_interval_seconds=_env_int(
+                "DH_HEARTBEAT_DREAM_ECHO_INTERVAL_SECONDS", 0
             ),
             qq_group_learning_enabled=_env_bool("DH_QQ_GROUP_LEARNING_ENABLED", False),
             qq_group_ingest_token=os.getenv("DH_QQ_GROUP_LEARNING_INGEST_TOKEN", ""),
             qq_group_review_token=os.getenv("DH_QQ_GROUP_LEARNING_REVIEW_TOKEN", ""),
             qq_group_id_key=os.getenv("DH_QQ_GROUP_LEARNING_ID_KEY", ""),
+            memory_fusion_enabled=_env_bool("DH_MEMORY_FUSION_ENABLED", False),
+            memory_scene_isolation_enabled=_env_bool("DH_MEMORY_SCENE_ISOLATION_ENABLED", False),
+            memory_m02_v2_readonly=_env_bool("DH_MEMORY_M02_V2_READONLY", False),
+            memory_canary_funnel_enabled=_env_bool("DH_MEMORY_CANARY_FUNNEL_ENABLED", False),
+            memory_canary_hash_key=os.getenv("DH_MEMORY_CANARY_HASH_KEY", ""),
+            memory_m02_shadow_conversations=tuple(
+                value.strip() for value in os.getenv("DH_MEMORY_M02_SHADOW_CONVERSATIONS", "").split(",")
+                if value.strip()
+            ),
+            qq_group_memory_id_key=memory_id_key,
+            qq_owner_person_key=owner_person_key,
+            public_safe_auto_activate=_env_bool("DH_PUBLIC_SAFE_AUTO_ACTIVATE", False),
             qq_group_worker_poll_seconds=_env_int(
                 "DH_QQ_GROUP_LEARNING_WORKER_POLL_SECONDS", 2
             ),
@@ -422,6 +509,21 @@ class Settings:
                 "DH_QQ_GROUP_LEARNING_TOMBSTONE_TTL_SECONDS", 7776000
             ),
             offline=_env_bool("DH_OFFLINE", False),
+            vision_enabled=_env_bool("DH_VISION_ENABLED", True),
+            vision_backend=os.getenv("DH_VISION_BACKEND", "local_vlm_hybrid").strip().lower() or "local_vlm_hybrid",
+            vision_camera_index=_env_int("DH_VISION_CAMERA_INDEX", 0),
+            vision_ollama_base_url=os.getenv("DH_VISION_OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip(),
+            vision_ollama_model=os.getenv("DH_VISION_OLLAMA_MODEL", "qwen2.5vl:3b").strip(),
+            vision_ollama_keep_alive=os.getenv("DH_VISION_OLLAMA_KEEP_ALIVE", "2m").strip(),
+            vision_ollama_timeout=_env_float("DH_VISION_OLLAMA_TIMEOUT", 120.0),
+            vision_max_side=_env_int("DH_VISION_MAX_SIDE", 768),
+            vision_jpeg_quality=_env_int("DH_VISION_JPEG_QUALITY", 78),
+            vision_warmup_frames=_env_int("DH_VISION_WARMUP_FRAMES", 8),
+            vision_watch_interval_seconds=_env_float("DH_VISION_WATCH_INTERVAL_SECONDS", 4.0),
+            vision_watch_cooldown_seconds=_env_float("DH_VISION_WATCH_COOLDOWN_SECONDS", 180.0),
+            vision_watch_max_minutes=_env_int("DH_VISION_WATCH_MAX_MINUTES", 30),
+            vision_watch_dhash_threshold=_env_int("DH_VISION_WATCH_DHASH_THRESHOLD", 6),
+            vision_watch_mse_threshold=_env_float("DH_VISION_WATCH_MSE_THRESHOLD", 180.0),
             log_level=os.getenv("DH_LOG_LEVEL", "INFO"),
             environment=os.getenv("DH_ENV", "dev"),
         )

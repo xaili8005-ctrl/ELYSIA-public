@@ -19,17 +19,21 @@ from cognition.cognition_engine import CognitionEngine
 from config.settings import Settings
 from core.subject_manager import SubjectManager
 from core.subject_state import RuntimeState, SleepState
-from core.utils import new_id, now, now_iso, parse_iso, truncate
-from language.chat_recall import factual_reply, guard_reply, QUERY_NOT_VERIFIED
+from core.utils import json_loads, new_id, now, now_iso, parse_iso, truncate
+from language.chat_recall import (
+    factual_reply, guard_reply, GROUP_MEMORY_UNAVAILABLE, group_recall_query,
+    is_group_transcript_request, QUERY_NOT_VERIFIED,
+)
 from language.quoted_message import QUOTE_QUESTION_INCOMPLETE, QUOTE_TIME_UNKNOWN
 from language.turn_trace import empty_trace, guard_grounding
 from emotion.emotion_manager import EmotionManager
 from goals.goal_manager import GoalManager
 from judgment.judgment_manager import JudgmentManager
 from learning.curiosity import PUBLIC_RESEARCH_SOURCE
-from language.contracts import PersonaView, TurnRequest
+from language.contracts import LanguageAnalysis, LanguageClaim, PersonaView, TurnRequest
 from language.expression import strip_redundant_reference_probe, strip_trailing_probe
 from language.rules import memory_payload_start
+from memory.canary_funnel import capture_prompt, capture_result
 from memory.dialogue_context import classify_dialogue
 from memory.memory_manager import MemoryManager
 from memory.memory_types import Lifecycle, MemoryType, ProtectionLevel, SourceType, TrustState
@@ -126,6 +130,8 @@ class Elysia:
         # 学习环（P0 阶段 3）：兴趣-人格联动 + 知识关联网络，可为 None
         self.learning_integration = learning_integration
         self.update_requests = update_requests
+        self._vision_watch: Any = None
+        self._vision_watch_callback: Any = None
 
     # ---------- 生命周期 ----------
     def _recent_turns(self, limit: int = 6, exclude_text: str | None = None, conversation_id: str = "default") -> list[dict[str, str]]:
@@ -186,6 +192,11 @@ class Elysia:
         }
 
     def shutdown(self) -> None:
+        if self._vision_watch is not None:
+            try:
+                self._vision_watch.stop(reason="shutdown")
+            except Exception:
+                pass
         self.blackbox.record(
             "subject_stopped",
             actor=self.subject.subject_id,
@@ -222,7 +233,18 @@ class Elysia:
                     "notes": [],
                 }
         language = self.cognition.language
-        turn_context = language.context(TurnRequest(text, conversation_id, message_id))
+        fusion = self.cognition.memory_fusion
+        owner_turn = fusion is not None and fusion.is_owner_private(conversation_id)
+        request = TurnRequest(
+            text, conversation_id, message_id, allow_group_memory_recall=owner_turn and memory_start is None,
+        )
+        turn_context = language.context(request)
+        group_query = group_recall_query(text, turn_context.quoted_message) if request.allow_group_memory_recall else ""
+        if group_query:
+            turn_context = replace(
+                turn_context, chat_recall=None, chat_query_attempted=False,
+                recall_from_quote=False, recall_query_text=None,
+            )
         turn_trace = empty_trace(turn_context.quoted_message)
         turn_trace["history_truncated"] = turn_context.history_truncated
         history_query = turn_context.chat_recall or {}
@@ -232,7 +254,14 @@ class Elysia:
                           chat_query_succeeded=query_succeeded,
                           chat_query_result_count=(history_query["user_count"] + history_query["assistant_count"]
                                                    if query_succeeded else None))
-        analysis = language.analyze(turn_context)
+        if group_query:
+            analysis = LanguageAnalysis(
+                turn_context.request, (LanguageClaim(text, text, 0, len(text), kind="question"),),
+                is_question=True, understanding=group_query, retrieval_query=group_query,
+                provider="local-group-memory", refers_to_memory=True,
+            )
+        else:
+            analysis = language.analyze(turn_context)
         is_correction = not analysis.is_question and (
             (len(analysis.claims) == 1 and analysis.claims[0].kind == "correction")
             or (analysis.degraded and classify_dialogue(text[memory_start or 0:]).kind == "correction")
@@ -242,7 +271,12 @@ class Elysia:
         # 兼容旧参数，但不得凭一个外部 ID 越过本会话的纠正定位。
         correction_target = resolved_target if correction_target in (None, resolved_target) else None
         self.emotion.apply_from_dialogue(turn_context, analysis)
-        result = self.cognition.analyze(text, context=turn_context, analysis=analysis)
+        observer = self.cognition.m02_shadow
+        observation = observer.begin_canary(turn_context) if observer is not None and not group_query else None
+        options = {"group_query": group_query} if group_query else {}
+        if observation is not None:
+            options["observation"] = observation
+        result = self.cognition.analyze(text, context=turn_context, analysis=analysis, **options)
         turn_trace["memory_hits"] = [{"id": item["id"], "score": item["score"]} for item in result.memories]
         # 学习环信号通道 1：对话不确定性登记知识缺口（不阻断对话）
         if self.learning is not None:
@@ -252,7 +286,9 @@ class Elysia:
             turn_context, analysis, result, PersonaView(prompt, self.emotion.current().dominant),
         )
         model_response = None
-        if turn_context.chat_recall is not None and memory_start is None:
+        if group_query and (is_group_transcript_request(group_query) or not result.reply_memories):
+            model_response = ModelResponse(GROUP_MEMORY_UNAVAILABLE, "local-group-history", "group-memory", 0)
+        elif turn_context.chat_recall is not None and memory_start is None:
             if query_succeeded:
                 recall_reply = factual_reply(history_query, turn_context.recall_query_text or text)
             elif history_query.get("error") == "quote_time_unavailable":
@@ -275,9 +311,13 @@ class Elysia:
                 context_filter_enabled=self.settings.context_filter_enabled,
                 context_filter_max_items=self.settings.context_filter_max_items,
                 context_filter_max_chars=self.settings.context_filter_max_chars,
+                prompt_memory_max_chars=self.settings.prompt_memory_max_chars,
+                prompt_memory_item_max_chars=self.settings.prompt_memory_item_max_chars,
                 turn_trace=turn_trace,
             )
             turn_trace["model_called"] = True
+            if observation is not None:
+                capture_prompt(observation, observer.canary_identity[0], messages, bool(turn_trace["candidate_count"]))
             model_response = self.model.generate(
                 messages,
                 context={
@@ -316,14 +356,16 @@ class Elysia:
                 if reply:
                     model_response = replace(model_response, text=reply)
         if model_response is not None and model_response.provider not in {
-            "local-context", "local-chat-recall"
+            "local-context", "local-chat-recall", "local-group-history",
         }:
+            has_group_memory = any(str(item.get("source_ref", "")).startswith("qq_group:")
+                                   for item in result.reply_memories)
             reply = guard_grounding(
                 model_response.text, text, turn_context.history, turn_context.quoted_message,
-                trace=turn_trace,
+                group_memory_recall=has_group_memory, trace=turn_trace,
             )
             if reply == model_response.text:
-                reply = guard_reply(reply, turn_context)
+                reply = guard_reply(reply, turn_context, group_memory_recall=has_group_memory)
             turn_trace["reply_guard_rewritten"] = reply != model_response.text
             model_response = replace(model_response, text=reply)
         notes = list(result.notes)
@@ -344,10 +386,16 @@ class Elysia:
             writes_paused = not writes_allowed
             if writes_paused:
                 notes.append("重要写入已暂停：本次不写入新记忆。")
-            elif has_memory_payload:
+            elif has_memory_payload and not group_query:
                 for candidate in self.cognition.memory_candidates(text, result, correction_target=correction_target):
                     try:
-                        memory = self.memory.write(candidate)
+                        if owner_turn:
+                            candidate.tags.append(fusion.owner_tag)
+                            with self.memory.db.transaction(immediate=True):
+                                memory = self.memory.write(candidate)
+                                fusion.align_private_preference(memory, conversation_id)
+                        else:
+                            memory = self.memory.write(candidate)
                     except (sqlite3.Error, OSError):
                         if not local_write_reply:
                             raise
@@ -415,6 +463,9 @@ class Elysia:
                 "memory_write_unconfirmed": write_failed,
             },
         )
+        if observation is not None:
+            capture_result(observation, result, model_response.text)
+            observer.record_canary(observation)
         return {
             "reply": model_response.text,
             "queued": False,
@@ -470,6 +521,199 @@ class Elysia:
         )
         result["audit_id"] = audit_id
         return result
+
+    # ---------- 笔记本前置摄像头视觉感知 ----------
+    def _vision_gate_error(self) -> str | None:
+        if not getattr(self.settings, "vision_enabled", True):
+            return "视觉感知功能当前已关闭（DH_VISION_ENABLED=false）。"
+        if self.sleep.sleeping:
+            return "爱莉希雅正在睡眠中，暂不开启摄像头。"
+        if self.ais.safe_mode or self.subject.state.safe_mode:
+            return "主体当前处于安全模式，已禁止开启摄像头。"
+        return None
+
+    def list_vision_devices(self, max_probe: int = 4) -> list[dict[str, Any]]:
+        gate_err = self._vision_gate_error()
+        if gate_err:
+            raise RuntimeError(gate_err)
+        from vision.camera_capture import list_cameras
+
+        return [
+            {"index": d.index, "name": d.name, "backend": d.backend}
+            for d in list_cameras(max_probe=max_probe)
+        ]
+
+    def look_around(
+        self,
+        question: str = "",
+        *,
+        camera_index: int | None = None,
+        frame_bytes: bytes | None = None,
+    ) -> dict[str, Any]:
+        """按需通过前置摄像头看一眼外部景象，仅保留内存处理，不自动写入长期记忆。"""
+        gate_err = self._vision_gate_error()
+        if gate_err:
+            self.blackbox.record(
+                "webcam_vision",
+                actor=self.subject.subject_id,
+                summary="拒绝摄像头抓拍请求",
+                decision="DENIED",
+                risk="low",
+                payload={"reason": gate_err},
+            )
+            raise RuntimeError(gate_err)
+
+        from vision.camera_capture import capture_snapshot, encode_jpeg_bytes
+        from vision.vision_processor import VisionProcessor
+        from PIL import Image
+        import io
+
+        if frame_bytes is not None:
+            from PIL import UnidentifiedImageError
+            from vision.vision_processor import VisionError
+            try:
+                with Image.open(io.BytesIO(frame_bytes)) as img:
+                    jpeg_bytes, width, height = encode_jpeg_bytes(
+                        img,
+                        max_side=self.settings.vision_max_side,
+                        quality=self.settings.vision_jpeg_quality,
+                    )
+            except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
+                raise VisionError("无法解析上传的图片数据") from exc
+            cam_idx = -1
+        else:
+            cam_idx = (
+                self.settings.vision_camera_index
+                if camera_index is None
+                else int(camera_index)
+            )
+            captured = capture_snapshot(
+                cam_idx,
+                warmup_frames=self.settings.vision_warmup_frames,
+                max_side=self.settings.vision_max_side,
+                quality=self.settings.vision_jpeg_quality,
+            )
+            jpeg_bytes = captured.jpeg_bytes
+            width = captured.width
+            height = captured.height
+
+        result = VisionProcessor(self.settings).analyze_frame(
+            jpeg_bytes,
+            question=question,
+            personality_prompt=self.personality.build_prompt(),
+            watch_mode=False,
+        )
+        audit_id = self.blackbox.record(
+            "webcam_vision",
+            actor=self.subject.subject_id,
+            summary="完成一次摄像头视觉观察",
+            decision="USER_REQUESTED",
+            risk="low",
+            payload={
+                "camera_index": cam_idx,
+                "width": width,
+                "height": height,
+                "backend": result.backend,
+                "model": result.model,
+                "fallback": result.fallback,
+            },
+        )
+        return {
+            "reply": result.reply,
+            "description": result.description,
+            "backend": result.backend,
+            "model": result.model,
+            "provider": result.provider,
+            "fallback": result.fallback,
+            "width": width,
+            "height": height,
+            "camera_index": cam_idx,
+            "audit_id": audit_id,
+        }
+
+    def start_vision_watch(
+        self,
+        *,
+        camera_index: int | None = None,
+        max_minutes: int | None = None,
+        on_share: Any = None,
+    ) -> dict[str, Any]:
+        gate_err = self._vision_gate_error()
+        if gate_err:
+            raise RuntimeError(gate_err)
+
+        from vision.vision_processor import VisionProcessor
+        from vision.watch_session import WatchSessionManager
+
+        if on_share is not None:
+            self._vision_watch_callback = on_share
+
+        def _handle_frame(jpeg_bytes: bytes) -> None:
+            if self._vision_gate_error() is not None:
+                return
+            res = VisionProcessor(self.settings).analyze_frame(
+                jpeg_bytes,
+                personality_prompt=self.personality.build_prompt(),
+                watch_mode=True,
+            )
+            if res.no_action or not res.reply:
+                return
+            self.blackbox.record(
+                "webcam_vision_watch",
+                actor=self.subject.subject_id,
+                summary="持续观察触发一次主动分享",
+                decision="ALLOWED",
+                risk="low",
+                payload={"backend": res.backend, "model": res.model},
+            )
+            if self._vision_watch_callback is not None:
+                self._vision_watch_callback(res.reply, res)
+
+        if self._vision_watch is None:
+            self._vision_watch = WatchSessionManager(
+                self.settings,
+                on_observation=_handle_frame,
+                can_continue=lambda: self._vision_gate_error() is None,
+            )
+        status = self._vision_watch.start(camera_index=camera_index, max_minutes=max_minutes)
+        self.blackbox.record(
+            "webcam_vision_watch",
+            actor=self.subject.subject_id,
+            summary="开启持续观察模式",
+            decision="USER_REQUESTED",
+            risk="low",
+            payload={"camera_index": status["camera_index"], "backend": status["backend"]},
+        )
+        return status
+
+    def stop_vision_watch(self, reason: str = "user_requested") -> dict[str, Any]:
+        if self._vision_watch is None:
+            return {"running": False, "backend": self.settings.vision_backend}
+        status = self._vision_watch.stop(reason=reason)
+        self.blackbox.record(
+            "webcam_vision_watch",
+            actor=self.subject.subject_id,
+            summary="关闭持续观察模式",
+            decision="USER_REQUESTED",
+            risk="low",
+            payload={"reason": reason},
+        )
+        return status
+
+    def vision_watch_status(self) -> dict[str, Any]:
+        if self._vision_watch is None:
+            return {
+                "running": False,
+                "camera_index": self.settings.vision_camera_index,
+                "backend": self.settings.vision_backend,
+                "remaining_seconds": 0,
+            }
+        return self._vision_watch.status()
+
+    def vision_preview_jpeg(self) -> bytes | None:
+        if self._vision_watch is None:
+            return None
+        return self._vision_watch.latest_preview_jpeg()
 
     # ---------- 记忆访问主权 ----------
     def decide_memory_access(
@@ -709,6 +953,15 @@ class Elysia:
                 self.ais.confirm_after_change("主体确认人格变化")
             return result
 
+    def reflect_interaction_personality(self, *, min_user_turns: int = 5) -> dict[str, Any]:
+        with self.subject.important_write_guard() as writes_allowed:
+            if not writes_allowed:
+                return {"evolved": False, "reason": "writes_paused", "changes": []}
+            result = self.sleep.personality_evolver.reflect(min_user_turns=min_user_turns)
+            if result.get("evolved"):
+                self.ais.confirm_after_change("日常相处人格渐进演化")
+            return result
+
     # ---------- 睡眠与梦境 ----------
     def consider_sleep(self, force: bool = False) -> dict[str, Any]:
         return self.sleep.consider_sleep(force=force)
@@ -738,6 +991,165 @@ class Elysia:
 
     def decay_dream_echoes(self, elapsed_hours: float) -> dict[str, Any]:
         return self.sleep.echo_decay(elapsed_hours)
+
+    @staticmethod
+    def _parse_sleep_decision_json(text: str) -> dict[str, Any] | None:
+        raw = (text or "").strip()
+        if not raw:
+            return None
+        if raw.startswith("```"):
+            raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE | re.DOTALL).strip()
+        parsed = json_loads(raw, None)
+        if not isinstance(parsed, dict):
+            start = raw.find("{")
+            end = raw.rfind("}")
+            if start != -1 and end > start:
+                parsed = json_loads(raw[start:end + 1], None)
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("sleep"), bool):
+            return None
+        return parsed
+
+    def decide_sleep_autonomously(self, *, now_dt: datetime | None = None) -> dict[str, Any]:
+        """由爱莉希雅结合当前真实状态与时间自主决定是否入睡及睡多久。"""
+        current_dt = now_dt or now()
+        emotion = self.emotion.current()
+        memory_pressure = self.sleep._recent_memory_pressure()
+        last_sleep_hours = self.sleep._hours_since_last_sleep()
+        trigger = self.sleep.trigger.evaluate(
+            fatigue=1.0 - emotion.energy,
+            attention=emotion.attention,
+            stress=emotion.stress,
+            memory_pressure=memory_pressure,
+            resource_pressure=0.2,
+            last_sleep_hours=last_sleep_hours,
+        )
+        if self.model.mock_mode:
+            return {
+                "sleep": False,
+                "reason": "model_unavailable",
+                "decided_by": "model_unavailable",
+                "trigger": trigger,
+            }
+        local = current_dt.astimezone()
+        part = (
+            "凌晨" if local.hour < 5 else "早上" if local.hour < 11 else "中午" if local.hour < 14
+            else "下午" if local.hour < 18 else "晚上" if local.hour < 22 else "深夜"
+        )
+        idle_sec = self.sleep.last_user_message_idle_seconds(current_dt)
+        idle_desc = "暂无对话记录" if idle_sec is None else f"约 {int(idle_sec // 60)} 分钟前"
+        today_count = self.sleep.today_sleep_count(current_dt)
+        system_prompt = (
+            f"{self.personality.build_prompt()}\n\n"
+            "现在没有人在对你说话，你需要自己感受当前状态并决定此刻要不要去睡一觉。\n"
+            f"当前本地时间：{local:%Y-%m-%d %H:%M}（{part}）。\n"
+            f"当前情绪：{emotion.dominant}，精力={emotion.energy:.2f}，压力={emotion.stress:.2f}，"
+            f"注意力={emotion.attention:.2f}，效价={emotion.valence:.2f}。\n"
+            f"距上次睡眠结束：约 {last_sleep_hours:.1f} 小时；今日已睡眠次数：{today_count}。\n"
+            f"对方上次和你说话：{idle_desc}；近期未整合记忆压力：{memory_pressure:.2f}。\n"
+            f"生理参考评分：{trigger['score']}（仅供参考，是否入睡、睡多久完全由你自己决定）。\n\n"
+            "请只输出严格 JSON（不要附加解释文字），格式：\n"
+            '{"sleep": true或false, "minutes": 30到180之间的整数, "reason": "你的真实想法（30字内）", '
+            '"goodnight_note": "如果决定去睡，想轻声留给对方的一句话，可为空"}'
+        )
+        try:
+            response = self.model.generate(
+                [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": "请做出你此刻的睡眠决定。"},
+                ],
+                context={"purpose": "sleep_decision", "no_web": True},
+            )
+        except Exception:
+            return {
+                "sleep": False,
+                "reason": "model_unavailable",
+                "decided_by": "model_unavailable",
+                "trigger": trigger,
+            }
+        if response.fallback or response.provider == "mock":
+            return {
+                "sleep": False,
+                "reason": "model_unavailable",
+                "decided_by": "model_unavailable",
+                "trigger": trigger,
+            }
+        parsed = self._parse_sleep_decision_json(response.text)
+        if parsed is None:
+            return {
+                "sleep": False,
+                "reason": "invalid_decision_json",
+                "decided_by": "model_unavailable",
+                "trigger": trigger,
+            }
+        want_sleep = bool(parsed["sleep"])
+        raw_minutes = parsed.get("minutes")
+        try:
+            minutes = int(raw_minutes) if raw_minutes is not None else self.settings.default_sleep_minutes
+        except (TypeError, ValueError):
+            minutes = self.settings.default_sleep_minutes
+        minutes = max(15, min(180, minutes))
+        reason = truncate(str(parsed.get("reason") or "").strip(), 120) or (
+            "想休息一下" if want_sleep else "现在还不想睡"
+        )
+        goodnight_note = truncate(str(parsed.get("goodnight_note") or "").strip(), 120)
+        self.blackbox.record(
+            "sleep_consideration",
+            actor="elysia",
+            summary="爱莉希雅自主评估是否进入睡眠",
+            decision="sleep" if want_sleep else "stay_awake",
+            risk="low",
+            payload={
+                "reason": reason,
+                "minutes": minutes if want_sleep else None,
+                "trigger": trigger,
+                "decided_by": "elysia",
+            },
+        )
+        return {
+            "sleep": want_sleep,
+            "minutes": minutes,
+            "reason": reason,
+            "goodnight_note": goodnight_note,
+            "trigger": trigger,
+            "decided_by": "elysia",
+        }
+
+    def auto_sleep_check(
+        self, *, dry_run: bool | None = None, now_dt: datetime | None = None,
+    ) -> dict[str, Any]:
+        """受前置护栏保护的自主入睡检查入口（供心跳与 API 调用）。"""
+        effective_dry_run = self.settings.sleep_auto_dry_run if dry_run is None else dry_run
+        gate = self.sleep.check_auto_sleep_gates(now_dt=now_dt)
+        if not gate["allowed"]:
+            return {"checked": False, "slept": False, "gate": gate}
+        decision = self.decide_sleep_autonomously(now_dt=now_dt)
+        if not decision["sleep"]:
+            return {
+                "checked": True,
+                "slept": False,
+                "dry_run": effective_dry_run,
+                "decision": decision,
+            }
+        if effective_dry_run:
+            return {
+                "checked": True,
+                "slept": False,
+                "dry_run": True,
+                "decision": decision,
+            }
+        started = self.sleep.start_realtime_sleep(
+            decision["minutes"],
+            reason=decision["reason"],
+            decided_by="elysia",
+            now_dt=now_dt,
+        )
+        return {
+            "checked": True,
+            "slept": bool(started.get("slept")),
+            "dry_run": False,
+            "decision": decision,
+            "session": started,
+        }
 
     # ---------- 目标 ----------
     def create_goal(self, title: str, description: str = "", **kwargs: Any) -> dict[str, Any]:
@@ -891,16 +1303,23 @@ class Elysia:
             return [{"error": str(exc)}]
 
     # ---------- 运行状态 ----------
-    def proactive_message(self) -> str | None:
+    def proactive_message(
+        self, *, usage_request_id: str | None = None, allow_model: bool = True,
+    ) -> str | None:
         if self.sleep.sleeping or not self.settings.proactive_enabled:
             return None
-        return self.action.proactive.propose(
-            self.emotion.describe(), self.goals.list(limit=1)
-        )
+        voice = None
+        if not allow_model:
+            voice = lambda kind, seed: seed
+        elif usage_request_id is not None:
+            voice = lambda kind, seed: self.proactive_voice(kind, seed, usage_request_id=usage_request_id)
+        return self.action.proactive.propose(self.emotion.describe(), self.goals.list(limit=1), voice=voice)
 
     PROACTIVE_SILENCE = "[沉默]"
 
-    def proactive_voice(self, kind: str, seed: str) -> str | None:
+    def proactive_voice(
+        self, kind: str, seed: str, *, usage_request_id: str | None = None,
+    ) -> str | None:
         """用她自己的话说出这次主动交流；返回 None 表示她此刻选择沉默。
 
         意图（seed）仍由规则组稿决定，这里只负责措辞与"要不要说"。任何不确定都回到
@@ -909,15 +1328,12 @@ class Elysia:
         if not self.settings.proactive_voice_enabled or self.model.mock_mode:
             return seed
         try:
-            response = self.model.generate(
-                self._proactive_voice_messages(kind, seed),
-                context={
-                    "purpose": "proactive_voice",
-                    "no_web": True,
-                    "emotion": self.emotion.describe(),
-                    "personality_hint": "温和、诚实、重视连续性与边界",
-                },
-            )
+            context = {"purpose": "proactive_voice", "no_web": True,
+                       "emotion": self.emotion.describe(),
+                       "personality_hint": "温和、诚实、重视连续性与边界"}
+            if usage_request_id is not None:
+                context.update(usage_request_id=usage_request_id, scheduled_proactive=True)
+            response = self.model.generate(self._proactive_voice_messages(kind, seed), context=context)
         except Exception:
             return seed
         if response.fallback or response.provider == "mock":

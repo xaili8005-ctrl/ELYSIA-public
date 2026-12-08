@@ -28,6 +28,8 @@ abstract class ApiClientBase {
   Future<Map<String, dynamic>> health();
 
   Future<Map<String, dynamic>> status();
+  Future<Map<String, dynamic>> selfUpdateRuns();
+  Future<Map<String, dynamic>> selfUpdateRun(String runId);
 
   Future<Map<String, dynamic>> memories(String query, {int limit = 5});
 
@@ -35,6 +37,21 @@ abstract class ApiClientBase {
 
   Future<Map<String, dynamic>> analyzeVideo(String path,
       {String question = ''});
+
+  Future<Map<String, dynamic>> visionSnapshot({String question = ''}) =>
+      throw UnimplementedError('visionSnapshot');
+
+  Future<Map<String, dynamic>> visionWatchStatus() =>
+      throw UnimplementedError('visionWatchStatus');
+
+  Future<Map<String, dynamic>> visionWatchStart({int? maxMinutes}) =>
+      throw UnimplementedError('visionWatchStart');
+
+  Future<Map<String, dynamic>> visionWatchStop() =>
+      throw UnimplementedError('visionWatchStop');
+
+  Future<Map<String, dynamic>> visionWatchPreview() =>
+      throw UnimplementedError('visionWatchPreview');
 
   Future<Map<String, dynamic>> auditLinkOpen(Map<String, dynamic> payload);
 

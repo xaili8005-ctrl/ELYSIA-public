@@ -55,6 +55,10 @@ class _ChatScreenState extends State<ChatScreen> {
   Timer? _replyTimer;
   bool _waitingReply = false;
   ChatMessage? _pendingUser;
+  bool _visionWatching = false;
+  bool _togglingVisionWatch = false;
+  int _watchGeneration = 0;
+  Timer? _watchTimer;
 
   @override
   void initState() {
@@ -69,6 +73,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
   @override
   void dispose() {
+    _watchTimer?.cancel();
     _replyTimer?.cancel();
     _wsSubscription?.cancel();
     _ws.removeListener(_onWsStateChanged);
@@ -128,6 +133,10 @@ class _ChatScreenState extends State<ChatScreen> {
             user == null &&
             !_messages.any((item) => item.id == id)) {
           _append(ChatMessage(id: id, role: ChatRole.user, text: message));
+        }
+        if (user != null && user == _pendingUser) {
+          _stopWaiting();
+          _pendingUser = null;
         }
         _acceptReply(data, user: user);
         break;
@@ -882,6 +891,19 @@ class _ChatScreenState extends State<ChatScreen> {
             ),
             const SizedBox(width: 8),
             IconButton(
+              tooltip: '让爱莉希雅看一眼（前置摄像头）',
+              onPressed: _waitingReply ? null : _lookAround,
+              icon: const Icon(Icons.photo_camera_outlined),
+            ),
+            IconButton(
+              tooltip: _visionWatching ? '停止持续观察' : '开启持续观察（看窗外）',
+              onPressed: _toggleVisionWatch,
+              icon: Icon(
+                _visionWatching ? Icons.visibility : Icons.visibility_outlined,
+                color: _visionWatching ? Colors.redAccent : null,
+              ),
+            ),
+            IconButton(
               tooltip: '分析本地视频',
               onPressed: _waitingReply ? null : _analyzeVideo,
               icon: const Icon(Icons.movie_outlined),
@@ -902,5 +924,78 @@ class _ChatScreenState extends State<ChatScreen> {
         ),
       ),
     );
+  }
+
+  Future<void> _lookAround() async {
+    if (_waitingReply) return;
+    final question = _input.text.trim();
+    if (question.isNotEmpty) {
+      _input.clear();
+    }
+    unawaited(_tts.stop());
+    final user = ChatMessage(
+      role: ChatRole.user,
+      text: question.isEmpty ? '（让爱莉希雅看一眼外面）' : '看看外面：$question',
+    );
+    _append(user);
+    _startWaiting(timeout: const Duration(minutes: 3));
+    try {
+      final resp = await _api.visionSnapshot(question: question);
+      if (!mounted || !_messages.contains(user)) return;
+      _stopWaiting();
+      _acceptReply(resp, user: user);
+    } on ApiException catch (error) {
+      if (!mounted || !_messages.contains(user)) return;
+      _stopWaiting();
+      _appendSystem('摄像头观察失败：${error.message}');
+    } catch (e) {
+      if (!mounted || !_messages.contains(user)) return;
+      _stopWaiting();
+      _appendSystem('摄像头观察失败：$e');
+    }
+  }
+
+  Future<void> _toggleVisionWatch() async {
+    if (_togglingVisionWatch) return;
+    _togglingVisionWatch = true;
+    final int gen = ++_watchGeneration;
+    try {
+      if (_visionWatching) {
+        _watchTimer?.cancel();
+        _watchTimer = null;
+        await _api.visionWatchStop();
+        if (!mounted || gen != _watchGeneration) return;
+        setState(() => _visionWatching = false);
+      } else {
+        final status = await _api.visionWatchStart();
+        if (!mounted || gen != _watchGeneration) return;
+        final running = status['running'] == true;
+        setState(() => _visionWatching = running);
+        _watchTimer?.cancel();
+        _watchTimer = running
+            ? Timer.periodic(const Duration(seconds: 4), (_) => _pollVisionWatch())
+            : null;
+      }
+    } catch (e) {
+      if (!mounted) return;
+      _appendSystem('持续观察切换失败：$e');
+    } finally {
+      _togglingVisionWatch = false;
+    }
+  }
+
+  Future<void> _pollVisionWatch() async {
+    if (!mounted || !_visionWatching) return;
+    final int gen = _watchGeneration;
+    try {
+      final status = await _api.visionWatchStatus();
+      final running = status['running'] == true;
+      if (!mounted || gen != _watchGeneration) return;
+      setState(() => _visionWatching = running);
+      if (!running) {
+        _watchTimer?.cancel();
+        _watchTimer = null;
+      }
+    } catch (_) {}
   }
 }

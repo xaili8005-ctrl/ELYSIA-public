@@ -57,6 +57,22 @@ class PresentationState {
   /// 是否展示特殊内容（素材与许可就绪前后端恒为 false）。
   final bool special;
 
+  PresentationState copyWith({
+    EmotionView? emotion,
+    String? expression,
+    PresentationAction? action,
+    SpeechState? speech,
+    bool? special,
+  }) {
+    return PresentationState(
+      emotion: emotion ?? this.emotion,
+      expression: expression ?? this.expression,
+      action: action ?? this.action,
+      speech: speech ?? this.speech,
+      special: special ?? this.special,
+    );
+  }
+
   /// 解析失败返回 null，由调用方保留上一个有效状态。
   static PresentationState? tryParse(Object? json) {
     if (json is! Map) {

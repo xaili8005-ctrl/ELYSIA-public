@@ -53,9 +53,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   bool _apply() {
+    final String rawHost = _host.text.trim();
+    if (rawHost.isEmpty || rawHost.contains('://') || RegExp(r'\s').hasMatch(rawHost)) {
+      setState(() => _result = '主机地址格式无效（请填写纯 IP 或域名，勿带 http://）');
+      return false;
+    }
     final int? port = int.tryParse(_port.text.trim());
     if (port == null || port <= 0 || port > 65535) {
       setState(() => _result = '端口必须是 1-65535 的整数');
+      return false;
+    }
+    try {
+      Uri(
+        scheme: _useTls ? 'https' : 'http',
+        host: rawHost.replaceAll(RegExp(r'^\[|\]$'), ''),
+        port: port,
+      );
+    } on FormatException {
+      setState(() => _result = '主机地址格式无效');
       return false;
     }
     _config.update(
@@ -187,7 +202,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             title: const Text('使用 Live2D 模型'),
             subtitle: Text(
               _useLive2D
-                  ? '开启：Live2D 模型（自备授权模型），支持口型同步'
+                  ? '开启：Live2D 模型（Hiyori），支持口型同步'
                   : '关闭：静态立绘（爱莉希雅 GIF），按情绪切换',
               style: TextStyle(color: Colors.white.withValues(alpha: 0.5)),
             ),
@@ -203,7 +218,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               decoration: const InputDecoration(
                 labelText: 'Live2D 模型目录',
                 helperText:
-                    'Flutter asset 相对路径，如 assets/live2d/custom；需在 pubspec.yaml 声明',
+                    'Flutter asset 相对路径，如 assets/live2d/Hiyori；需在 pubspec.yaml 声明',
                 border: OutlineInputBorder(),
               ),
             ),
@@ -212,7 +227,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               controller: _live2dModelFile,
               decoration: const InputDecoration(
                 labelText: '模型文件名',
-                helperText: '.model3.json 文件名，如 model.model3.json',
+                helperText: '.model3.json 文件名，如 Hiyori.model3.json',
                 border: OutlineInputBorder(),
               ),
             ),

@@ -15,7 +15,8 @@ class _IoWsConnection implements WsConnection {
   final WebSocket _socket;
 
   @override
-  Stream<String> get messages => _socket.cast<String>();
+  Stream<String> get messages =>
+      _socket.where((Object? event) => event is String).cast<String>();
 
   @override
   void send(String data) => _socket.add(data);

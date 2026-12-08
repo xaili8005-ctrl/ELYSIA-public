@@ -189,11 +189,17 @@ class _PortraitArea extends StatelessWidget {
               // 情绪氛围光晕（视觉主导层）
               _AmbientGlow(accent: accent, idle: idle, speaking: speaking),
               // 思考粒子（仅思考时显示）
-              if (thinking) ThinkingParticles(accent: accent, idle: idle),
+              if (thinking)
+                Positioned.fill(
+                  child: ThinkingParticles(accent: accent, idle: idle),
+                ),
               // 立绘本体：呼吸 + 眨眼 + 眼神微动 + 动作联动
               AnimatedBuilder(
                 animation: idle,
                 builder: (BuildContext context, Widget? child) {
+                  if (avatar.kind != 'static') {
+                    return child ?? const SizedBox.shrink();
+                  }
                   final double t = idle.value;
                   final double phase = t * 2 * math.pi;
 
@@ -243,11 +249,14 @@ class _PortraitArea extends StatelessWidget {
                   switchOutCurve: Curves.easeIn,
                   child: KeyedSubtree(
                     // 静态立绘按情绪键切换以触发 cross-fade；
-                    // Live2D 保持挂载，情绪/动作由原生参数平滑过渡。
-                    key: ValueKey<String>(avatar.kind == 'live2d'
-                        ? 'live2d'
-                        : presentation.emotion.key),
-                    child: avatar.build(context, presentation),
+                    // Live2D / PseudoLive2D 保持挂载，情绪/动作由内部状态平滑过渡。
+                    key: ValueKey<String>(avatar.kind == 'static'
+                        ? presentation.emotion.key
+                        : avatar.kind),
+                    child: avatar.build(
+                      context,
+                      presentation.copyWith(action: action),
+                    ),
                   ),
                 ),
               ),
