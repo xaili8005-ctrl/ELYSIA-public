@@ -28,7 +28,7 @@ abstract class AvatarAdapter {
 }
 
 /// 当前默认适配器：
-/// - Windows 且开启 Live2D → 自备授权模型 Live2D
+/// - Windows 且开启 Live2D → Hiyori Live2D
 /// - 其余（含 Live2D 关闭）→ 爱莉希雅伪 Live2D（呼吸/摆动/说话律动）
 AvatarAdapter defaultAvatarAdapter() {
   if (!kIsWeb && defaultTargetPlatform == TargetPlatform.windows) {
@@ -67,7 +67,7 @@ class StaticPortraitAdapter extends AvatarAdapter {
 
 /// Live2D 适配器（手册 10.3，方案 B 原生桥接，阶段 L1）。
 ///
-/// 可通过 [AppConfig] 配置有授权的模型；此版本不附模型。
+/// 模型路径来自 [AppConfig]，可在设置页配置；默认使用官方示例 Hiyori。
 /// 原生插件或素材缺失时由 [_Live2DStage] 自动回退静态立绘。
 class Live2DAvatarAdapter extends AvatarAdapter {
   const Live2DAvatarAdapter();
@@ -146,13 +146,28 @@ class _PortraitImage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // 优先 GIF（带动画），回退 PNG，再回退 idle，最后占位提示。
     return Image.asset(
-      '${StaticPortraitAdapter.basePath}/$emotionKey.png',
+      '${StaticPortraitAdapter.basePath}/$emotionKey.gif',
       fit: BoxFit.contain,
-      errorBuilder: (context, error, stack) => Image.asset(
-        '${StaticPortraitAdapter.basePath}/idle.png',
+      errorBuilder: (BuildContext context, Object error, StackTrace? stack) =>
+          Image.asset(
+        '${StaticPortraitAdapter.basePath}/$emotionKey.png',
         fit: BoxFit.contain,
-        errorBuilder: (context, error, stack) => const _PortraitPlaceholder(),
+        errorBuilder: (BuildContext context, Object error, StackTrace? stack) =>
+            Image.asset(
+          '${StaticPortraitAdapter.basePath}/idle.gif',
+          fit: BoxFit.contain,
+          errorBuilder: (BuildContext context, Object error,
+                  StackTrace? stack) =>
+              Image.asset(
+            '${StaticPortraitAdapter.basePath}/idle.png',
+            fit: BoxFit.contain,
+            errorBuilder: (BuildContext context, Object error,
+                    StackTrace? stack) =>
+                const _PortraitPlaceholder(),
+          ),
+        ),
       ),
     );
   }

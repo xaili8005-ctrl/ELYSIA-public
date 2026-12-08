@@ -12,6 +12,7 @@ from ais.ais_manager import AISManager
 from blackbox.blackbox_manager import BlackboxManager
 from cognition.cognition_engine import CognitionEngine
 from config.settings import Settings, load_settings
+from core.autonomous_runtime import AutonomousRuntime
 from core.elysia import Elysia
 from core.event_bus import EventBus
 from core.subject_manager import SubjectManager
@@ -27,6 +28,12 @@ from language.contracts import ContextProvider, ExpressionPolicy, LanguageAnalyz
 from language.service import LanguageServices
 from language.structured import DeepSeekStructuredExtractor, StructuredLanguageAnalyzer
 from memory.memory_manager import MemoryManager
+from memory.scene_recall import SceneRecall
+from memory.m02_shadow import M02ShadowObserver
+from memory.canary_funnel import code_commit_sha
+from memory.group_memory import GroupMemoryStore
+from memory.memory_fusion import MemoryFusionCoordinator
+from memory.public_safe_profile import PublicSafeProfiles
 from memory_sovereignty.msm_manager import MSMManager
 from model.model_manager import ModelManager
 from model.embedding_client import EmbeddingManager
@@ -60,6 +67,7 @@ class SystemCoordinator:
         memory_reranker: MemoryReranker | None = None,
     ) -> None:
         self.settings = settings or load_settings()
+        self.code_commit_sha = code_commit_sha()
         self.db = Database(self.settings.db_path)
         if language_analyzer is None and self.settings.structured_language_enabled and not self.settings.offline:
             language_analyzer = StructuredLanguageAnalyzer(DeepSeekStructuredExtractor(self.settings))
@@ -117,12 +125,30 @@ class SystemCoordinator:
             audit=memory_audit, embedding_manager=self.embeddings,
             reranker=memory_reranker,
         )
-        self.emotion = EmotionManager(self.db, self.settings.subject_id)
+        self.group_memory_store = self.public_safe_profiles = self.memory_fusion = None
+        if self.settings.memory_fusion_enabled and len(self.settings.qq_group_memory_id_key) >= 16:
+            self.group_memory_store = GroupMemoryStore(
+                self.db, self.settings, self.memory, self.blackbox,
+                id_key=self.settings.qq_group_memory_id_key,
+                owner_person_key=self.settings.qq_owner_person_key,
+            )
+            self.public_safe_profiles = PublicSafeProfiles(self.db)
+            self.memory_fusion = MemoryFusionCoordinator(
+                self.settings, self.db, self.memory, self.group_memory_store,
+                self.public_safe_profiles, self.blackbox,
+            )
+            self.backups.after_restore = self.memory_fusion.sync_after_backup_restore
+        self.emotion = EmotionManager(
+            self.db, self.settings.subject_id, half_life_seconds=self.settings.emotion_half_life_seconds,
+        )
         self.memory.emotion_bridge = self.emotion.bridge
         self.judgment = JudgmentManager(
             self.db, self.blackbox, self.settings.subject_id
         )
-        self.cognition = CognitionEngine(self.memory, self.emotion, self.judgment, language=self.language)
+        self.cognition = CognitionEngine(
+            self.memory, self.emotion, self.judgment, language=self.language,
+            memory_fusion=self.memory_fusion,
+        )
         self.permissions = PermissionManager(self.db, self.blackbox)
         self.etlt = ETLTManager(self.permissions)
         self.cross_ai = CrossAIAccessPolicy(self.permissions)
@@ -154,6 +180,10 @@ class SystemCoordinator:
         self.msm = MSMManager(
             self.db, self.memory, self.blackbox, self.settings.subject_id
         )
+        if self.settings.memory_scene_isolation_enabled:
+            self.cognition.scene_recall = SceneRecall(
+                self.memory, self.msm, content_limit=self.settings.context_filter_max_chars,
+            )
         self.model = ModelManager(self.settings)
         self.group_materials = GroupMaterialManager(
             self.db,
@@ -235,6 +265,24 @@ class SystemCoordinator:
         self.proactive = ProactiveCommunication(
             self.elysia, self.conversation.notifications
         )
+        self.autonomy = AutonomousRuntime(self) if self.settings.autonomous_scheduler_enabled else None
+        canary_identity = None
+        if self.settings.memory_canary_funnel_enabled and self.code_commit_sha and not any((
+            self.settings.memory_scene_isolation_enabled, self.settings.memory_async_distill_enabled,
+            self.settings.memory_archive_sync_enabled,
+        )):
+            hash_key = self.settings.memory_canary_hash_key.encode("utf-8")
+            if len(hash_key) >= 32:
+                group = "m02_readonly" if self.settings.memory_m02_v2_readonly else "control_all_off"
+                canary_identity = (hash_key, self.code_commit_sha, group)
+        if self.settings.memory_m02_shadow_conversations and (self.settings.memory_m02_v2_readonly or canary_identity):
+            self.cognition.m02_shadow = M02ShadowObserver(
+                self.settings.logs_dir / "m02_shadow.sqlite3",
+                self.settings.db_path,
+                self.settings.memory_m02_shadow_conversations,
+                self.memory_fusion.is_owner_private if self.memory_fusion is not None else lambda _: False,
+                parser_enabled=self.settings.memory_m02_v2_readonly, canary_identity=canary_identity,
+            )
 
     def _load_device_id(self) -> str:
         row = self.db.query_one(
@@ -251,7 +299,11 @@ class SystemCoordinator:
         return device_id
 
     def startup(self) -> dict[str, Any]:
+        if self.memory_fusion is not None:
+            self.memory_fusion.sync_after_backup_restore()
         result = self.elysia.startup()
+        if self.autonomy is not None and not self._running:
+            self.autonomy.recover()
         self._running = True
         self.event_bus.publish("system_started", {"boot": result.get("boot_id")})
         return result
@@ -264,6 +316,10 @@ class SystemCoordinator:
         if self._running:
             self.elysia.shutdown()
             self._running = False
+        if self.cognition.m02_shadow is not None:
+            self.cognition.m02_shadow.close()
+        if self.cognition.scene_recall is not None:
+            self.cognition.scene_recall.close()
         self.db.close()
 
 

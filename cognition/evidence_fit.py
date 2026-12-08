@@ -90,6 +90,27 @@ CURRENT_STATE = re.compile(r"喜欢|偏好|住|定居|上班|上课|工作|通�
 LOOKING_BACK = re.compile(r"(?:想起|记得|回忆|回想|忆起)")
 SENTENCE_BOUNDARY = re.compile(r"[。！？!?；;\n]+")
 CLAUSE_BOUNDARY = re.compile(r"[，,]+")
+PROJECT_ID = r"[A-Z0-9][A-Z0-9_.-]*"
+PROJECT_NAME = rf"(?:{PROJECT_ID}|[\u4e00-\u9fff]{{1,16}}?)"
+LABELLED_NAME = rf"(?:{PROJECT_ID}|[\u4e00-\u9fff]{{1,16}}?(?=\s|的|已|校验码|$))"
+PROJECT_LABEL = rf"(?:项目\s*(?={PROJECT_ID})|项目\s+)"
+PROJECT_REFERENCE = (
+    rf"{PROJECT_LABEL}(?P<labelled>{LABELLED_NAME})|"
+    rf"(?P<named>{PROJECT_NAME})\s*项目(?!\s*{PROJECT_ID}|组)"
+)
+PROJECT_MENTION = re.compile(PROJECT_REFERENCE, re.IGNORECASE)
+CHECKSUM_QUESTION = re.compile(
+    rf"(?:{PROJECT_REFERENCE}|(?P<bare>{PROJECT_ID}))\s*的?\s*校验码",
+    re.IGNORECASE,
+)
+LEADING_PROJECT_ID = re.compile(rf"^\s*({PROJECT_ID})(?=\s+|[，,])", re.IGNORECASE)
+CHECKSUM_VALUE = re.compile(
+    r"校验码\s*(?:是|为|[:：])\s*[\"“「『]?(?P<value>[\w][\w./-]{0,63})[\"”」』]?\s*$"
+)
+CHECKSUM_PLACEHOLDER = re.compile(
+    r"^(?:待定|未定|暂无|未知|待确认|未提供|未分配|未生成|不详)|^(?:TBD|TBA|N/?A|NONE|NULL|UNKNOWN)$",
+    re.IGNORECASE,
+)
 
 
 def _part_key(part: re.Match[str]) -> tuple[int | str, str]:
@@ -163,6 +184,37 @@ def _matches_ticket_occurrence(query: str, statement: str) -> bool:
     return not recorded_times and not PAST.search(statement)
 
 
+def _checksum_statements(query: str, statements: list[str]) -> list[str]:
+    asked = CHECKSUM_QUESTION.search(query)
+    if not asked:
+        return []
+    project = next(name.casefold() for name in asked.groups() if name is not None)
+    matched = []
+    for statement in statements:
+        clauses = CLAUSE_BOUNDARY.split(statement)
+        owners = []
+        for clause in clauses:
+            names = {(match["labelled"] or match["named"]).casefold()
+                     for match in PROJECT_MENTION.finditer(clause)}
+            mention = CHECKSUM_QUESTION.search(clause)
+            if mention and mention["bare"]:
+                names.add(mention["bare"].casefold())
+            owners.append(names - {"该", "此", "这个", "那个"})
+        # A leading identifier also identifies the project in older imported notes.
+        leading = LEADING_PROJECT_ID.match(statement)
+        if leading and leading[1].casefold() == project:
+            owners[0].add(project)
+        mentioned = set().union(*owners)
+        for clause, local in zip(clauses, owners):
+            if (local or mentioned) != {project}:
+                continue
+            answer = CHECKSUM_VALUE.search(clause)
+            if answer and not CHECKSUM_PLACEHOLDER.search(answer["value"].rstrip(".")):
+                matched.append(statement)
+                break
+    return matched
+
+
 def evidence_exclusion(query: str, memory: Memory) -> str | None:
     """Return the reason a single candidate cannot support this question."""
     if memory.is_context_only or memory.source_type in {SourceType.DREAM.value, SourceType.HYPOTHESIS.value}:
@@ -184,9 +236,15 @@ def evidence_exclusion(query: str, memory: Memory) -> str | None:
         statements = [part for part in statements if PAST.search(part)]
         if not statements:
             return "past_time_unverified"
-    statements = [statement for statement in statements if _matches_subject(query, statement)]
-    if not statements:
-        return "subject_unverified"
+    asks_checksum = "校验码" in query
+    if asks_checksum:
+        statements = _checksum_statements(query, statements)
+        if not statements:
+            return "attribute_missing"
+    else:
+        statements = [statement for statement in statements if _matches_subject(query, statement)]
+        if not statements:
+            return "subject_unverified"
     part = PART.search(query)
     if part:
         expected = _part_key(part)
@@ -195,7 +253,7 @@ def evidence_exclusion(query: str, memory: Memory) -> str | None:
         if not statements:
             return "part_unverified"
     fields = [answer for cue, answer in QUESTION_FIELDS if cue.search(query)]
-    if not fields:
+    if not fields and not asks_checksum:
         return "attribute_missing"
     if TICKET_STATUS_QUESTION.search(query):
         statements = [

@@ -359,12 +359,12 @@ class ProactiveAction:
 
     def propose(
         self, emotion: dict[str, Any], goals: list[dict[str, Any]],
-        *, now_dt: datetime | None = None,
+        *, now_dt: datetime | None = None, voice: Callable[[str, str], str | None] | None = None,
     ) -> str | None:
         if not self.enabled:
             return None
         kind, message = self._compose(emotion, goals)
-        return self._propose(kind, message, now_dt=now_dt, voice=self.voice)
+        return self._propose(kind, message, now_dt=now_dt, voice=self.voice if voice is None else voice)
 
     def propose_message(
         self, kind: str, message: str, *, now_dt: datetime | None = None,

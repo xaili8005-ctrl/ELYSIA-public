@@ -18,6 +18,7 @@ class TurnRequest:
     text: str
     conversation_id: str = "default"
     message_id: str | None = None
+    allow_group_memory_recall: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +45,7 @@ class TurnContext:
     recall_from_quote: bool = False
     recall_query_text: str | None = None
     chat_query_attempted: bool = False
+    private_events: tuple[TurnMessage, ...] = ()
 
     def messages(self) -> list[dict[str, str]]:
         return [{"role": item.role, "content": item.content} for item in self.history]

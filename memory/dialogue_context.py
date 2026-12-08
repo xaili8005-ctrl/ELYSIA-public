@@ -28,8 +28,10 @@ _ATTRIBUTED_QUOTE = re.compile(r"^([\u4e00-\u9fff]{2,8}?)(?:说|提到)[：:]\s*
 _HEARD_REPORT = re.compile(
     r"^我(?:刚才|刚刚|昨天)?听([\u4e00-\u9fff]{1,12}?)(?:说|提到)[：:,，\s]*(.+)$"
 )
+# These fixed words end in 时 without introducing a condition.
+_TIME_CONDITION = r"(?:的时候|(?<![平有随暂准按同及小])时)"
 _CONDITIONAL_CLAUSE = re.compile(
-    r"^(?:在)?([^，。！？；、,!?;]{1,16}?)(?:的时候|时|我(?=不?吃|不?喝|不?用))"
+    rf"^(?:在)?([^，。！？；、,!?;]{{1,16}}?)(?:{_TIME_CONDITION}|我(?=不?吃|不?喝|不?用))"
     r"(我?[^，。！？；,!?;]+)$"
 )
 _IMPLICIT_CLAUSE = re.compile(
@@ -64,7 +66,7 @@ def classify_dialogue(text: str) -> DialogueContext:
                 return DialogueContext("conditional")
             clauses.append((clause[1], clause[2]))
         return DialogueContext("conditional", clauses=tuple(clauses))
-    if re.match(r"^(?:只要|只有|除非|在[^，。]{1,20}(?:时|情况下))", value):
+    if re.match(rf"^(?:只要|只有|除非|在[^，。]{{1,20}}(?:{_TIME_CONDITION}|情况下))", value):
         return DialogueContext("conditional")
     return DialogueContext("statement")
 

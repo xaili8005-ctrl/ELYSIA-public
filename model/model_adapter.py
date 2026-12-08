@@ -24,6 +24,10 @@ from model.usage import UsageUnavailable, attempt_scope, request_id
 logger = logging.getLogger(__name__)
 
 
+SCHEDULED_VOICE_INPUT_BYTES = 12_000
+SCHEDULED_VOICE_OUTPUT_TOKENS = 256
+
+
 @dataclass(slots=True)
 class ModelResponse:
     text: str
@@ -159,7 +163,7 @@ class OpenAICompatibleAdapter(ModelAdapter):
             # 服务器已响应（401/404/5xx 等），不是通道问题，原样抛出
             raise
         except (urllib.error.URLError, OSError) as exc:
-            if not self.proxy_fallback_direct:
+            if not self.proxy_fallback_direct or getattr(request, "_elysia_single_transport", False):
                 raise
             logger.warning("模型代理通道不可用（%s），本次请求改为直连", type(exc).__name__)
             if meter := getattr(request, "_elysia_usage", None):
@@ -182,6 +186,8 @@ class OpenAICompatibleAdapter(ModelAdapter):
             "stream": False,
         }
         context = context or {}
+        proactive_voice = context.get("purpose") == "proactive_voice"
+        scheduled_voice = proactive_voice and context.get("scheduled_proactive") is True
         structured = bool(context.get("language_json"))
         json_only = bool((context or {}).get("json_only"))
         no_web = bool((context or {}).get("no_web"))
@@ -193,9 +199,13 @@ class OpenAICompatibleAdapter(ModelAdapter):
         if structured:
             request_body["thinking"] = {"type": "disabled"}
         elif not no_web and not json_only and self.web_tools and self.model == "deepseek-flash":
+            # 历史筛选可能留下没有用户前文的回复，DeepSeek 联网请求会拒绝这种顺序。
+            first_user = next((i for i, item in enumerate(messages) if item["role"] == "user"), len(messages))
+            messages = [item for item in messages[:first_user] if item["role"] != "assistant"] + messages[first_user:]
             # DeepSeek 托管网页工具会在服务端检索/读取并返回 citations；
             # 禁用 thinking 以使用轻量搜索模式，避免把网页正文交给本地执行。
             request_body.update({
+                "messages": messages,
                 "thinking": {"type": "disabled"},
                 "tools": [
                     {"type": "deepseek_web_search"},
@@ -206,6 +216,12 @@ class OpenAICompatibleAdapter(ModelAdapter):
             # 主动措辞等纯表达上下文不得通过供应商托管工具联网或启用思考模式。
             request_body.pop("tools", None)
             request_body.pop("thinking", None)
+        if scheduled_voice:
+            if sum(len(message["content"].encode("utf-8")) for message in messages) > SCHEDULED_VOICE_INPUT_BYTES:
+                raise ModelCallError("主动措辞输入超过预留预算")
+            request_body["max_tokens"] = SCHEDULED_VOICE_OUTPUT_TOKENS
+            if self.provider == "deepseek":
+                request_body["thinking"] = {"type": "disabled"}
         research = bool((context or {}).get("public_web_research"))
         if research:
             request_body["max_tokens"] = 1200
@@ -219,7 +235,9 @@ class OpenAICompatibleAdapter(ModelAdapter):
         }
         last_error: Exception | None = None
         started = time.perf_counter()
-        max_retries = 0 if research else self.max_retries
+        # 单轮可走代理和直连各一次，后台措辞不再叠加适配器重试。
+        max_retries = 0 if research or proactive_voice else self.max_retries
+        timeout = min(self.timeout, 4.0) if proactive_voice else self.timeout
         feature = context.get("usage_feature", "research" if research else self.usage_feature)
         trigger = context.get("usage_trigger", "background" if research else self.usage_trigger)
         channel = context.get("usage_channel", self.usage_channel)
@@ -249,10 +267,12 @@ class OpenAICompatibleAdapter(ModelAdapter):
                 request = urllib.request.Request(
                     endpoint, data=body, headers=headers, method="POST"
                 )
+                if scheduled_voice:
+                    request._elysia_single_transport = True
                 with attempt_scope(self.usage_ledger, logical_request, feature, trigger, channel,
                                    self.provider, self.model, extra_kind=extra) as meter:
                     request._elysia_usage = meter
-                    with self._open(request, timeout=self.timeout) as response:
+                    with self._open(request, timeout=timeout) as response:
                         payload = json.loads(response.read().decode("utf-8"))
                     if meter:
                         meter.capture(payload)

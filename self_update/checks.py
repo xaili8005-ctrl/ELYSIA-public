@@ -1,6 +1,7 @@
 """Rule, test, and startup checks for isolated self-update workspaces."""
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -22,6 +23,7 @@ from self_update.policy import (
     changed_files,
     parse_change_metrics,
     patch_added_lines,
+    patch_for_worktree,
     validate_patch,
 )
 from self_update.redaction import redact_sensitive
@@ -180,34 +182,45 @@ def check_rules(diff: str, workspace: Path, settings: Settings) -> CheckResult:
 
 
 def _run_process(
-    command: list[str], cwd: Path, timeout: float, input_text: str | None = None,
+    command: list[str], cwd: Path, timeout: float, input_bytes: bytes | None = None,
 ) -> CommandResult:
+    reviewer_key = os.environ.get("DH_SELF_UPDATE_REVIEWER_API_KEY_ENV", "").strip().upper()
+    credential_keys = {
+        "DEEPSEEK_API_KEY", "DEEPSEEK_REVIEWER_API_KEY", "EMBEDDING_API_KEY", reviewer_key,
+        "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS",
+    }
+    # The isolated checks use local Git only. Keep the host's injected credential configuration out.
+    env = {
+        key: value for key, value in os.environ.items()
+        if not key.upper().startswith(("DH_", "ELYSIA_", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+        and key.upper() not in credential_keys
+    }
+    env["PYTHONUTF8"] = "1"
     try:
         completed = subprocess.run(
             command,
             cwd=cwd,
-            input=input_text,
+            env=env,
+            input=input_bytes,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=max(1.0, timeout),
             check=False,
         )
         return CommandResult(
-            completed.returncode, completed.stdout, completed.stderr,
+            completed.returncode, completed.stdout.decode("utf-8", errors="replace"),
+            completed.stderr.decode("utf-8", errors="replace"),
         )
     except subprocess.TimeoutExpired as exc:
-        stdout = exc.stdout if isinstance(exc.stdout, str) else ""
-        stderr = exc.stderr if isinstance(exc.stderr, str) else ""
+        stdout = (exc.stdout or b"").decode("utf-8", errors="replace")
+        stderr = (exc.stderr or b"").decode("utf-8", errors="replace")
         return CommandResult(124, stdout, stderr, timed_out=True)
     except OSError as exc:
         return CommandResult(127, stderr=str(exc))
 
 
 def _apply_patch(diff: str, workspace: Path) -> CommandResult:
-    patch = diff.rstrip("\n") + "\n"
-    base = ["git", "apply", "--whitespace=nowarn"]
+    patch = patch_for_worktree(diff, workspace)
+    base = ["git", "-c", "core.autocrlf=false", "apply", "--whitespace=nowarn"]
     checked = _run_process([*base, "--check", "-"], workspace, 30.0, patch)
     if not checked.ok:
         return checked

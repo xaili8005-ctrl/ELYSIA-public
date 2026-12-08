@@ -11,7 +11,11 @@ import threading
 from typing import Any
 
 from core.utils import json_dumps, json_loads, new_id, now_iso
-from language.quoted_message import QUOTE_MISSING, QUOTE_UNVERIFIED
+from language.chat_recall import (
+    GROUP_HISTORY_UNAVAILABLE, GROUP_MEMORY_UNAVAILABLE, group_memory_question,
+    is_group_history_question, is_group_transcript_request,
+)
+from language.quoted_message import QUOTE_MISSING, QUOTE_UNVERIFIED, is_short_reference
 from language.turn_trace import empty_trace, trace_timestamp, TRACE_RETENTION_SECONDS
 from storage.database import Database
 
@@ -75,25 +79,72 @@ class ConversationManager:
                 cache_key = (conversation_id, client_message_id)
                 result = self._reply(
                     text, priority, conversation_id, None, message_id,
-                    model_result=(self._client_message_results.get(cache_key) or self._local_quote_reply(quoted_message)),
+                    model_result=self._client_message_results.get(cache_key)
+                    or self._local_private_reply(text, conversation_id, quoted_message),
                     cache_key=cache_key,
                 )
                 result["client_message_id"] = client_message_id
                 return result
         message_id = self._record("user", text, metadata)
         result = self._reply(text, priority, conversation_id, None, message_id,
-                             model_result=self._local_quote_reply(quoted_message))
+                             model_result=self._local_private_reply(text, conversation_id, quoted_message))
         result["client_message_id"] = client_message_id
         return result
 
-    @staticmethod
-    def _local_quote_reply(quoted_message):
-        if quoted_message and quoted_message["status"] in ("unavailable", "unverified"):
+    def _local_private_reply(self, text, conversation_id, quoted_message):
+        quote = quoted_message or {}
+        quoted_question = (quote["text"] if quote.get("status") == "found"
+                           and quote.get("sender") == "user" and not quote.get("truncated")
+                           and is_short_reference(text) else "")
+        fusion = getattr(getattr(self.elysia, "cognition", None), "memory_fusion", None)
+        owner = fusion is not None and fusion.is_owner_private(conversation_id)
+        if owner and (command_reply := self._public_safe_command(text, fusion)) is not None:
+            reply, model = command_reply, "local-public-safe"
+        elif owner and (group_memory_question(text) or group_memory_question(quoted_question)
+                        or is_group_transcript_request(text) or is_group_transcript_request(quoted_question)):
+            if not (is_group_transcript_request(text) or is_group_transcript_request(quoted_question)):
+                return None
+            reply, model = GROUP_MEMORY_UNAVAILABLE, "local-group-history"
+        elif conversation_id.startswith("qq:private:") and (
+                is_group_history_question(text) or is_group_history_question(quoted_question)):
+            reply, model = GROUP_HISTORY_UNAVAILABLE, "local-group-history"
+        elif quote.get("status") in ("unavailable", "unverified"):
             reply = QUOTE_MISSING if quoted_message["status"] == "unavailable" else QUOTE_UNVERIFIED
-            return {"reply": reply, "queued": False, "trust_state": "UNKNOWN",
-                    "model": "local-quote", "fallback": False, "memories_written": [], "notes": [],
-                    "turn_trace": empty_trace(quoted_message)}
+            model = "local-quote"
+        else:
+            return None
+        return {"reply": reply, "queued": False, "trust_state": "UNKNOWN",
+                "model": model, "fallback": False, "memories_written": [], "notes": [],
+                "turn_trace": empty_trace(quoted_message)}
+
+    @staticmethod
+    def _public_safe_command(text, fusion):
+        command, _, argument = text.replace("：", ":", 1).partition(":")
+        argument = argument.strip()
+        if text == "爱莉公开默契列表":
+            rows = fusion.profiles.list()
+            return "\n".join(f"{row['profile_id']} [{row['status']}] {row['public_statement']}"
+                             for row in rows) or "还没有公开默契。"
+        try:
+            if command == "爱莉公开默契添加":
+                row = fusion.profiles.add(argument)
+                return f"已启用公开默契 {row['profile_id']}。"
+            if command == "爱莉公开默契批准" and argument:
+                fusion.profiles.approve(argument, approval_source="explicit_user")
+                return "已批准并启用公开默契。"
+            if command == "爱莉公开默契撤回" and argument:
+                count = fusion.profiles.revoke(None if argument == "全部" else argument)
+                return f"已撤回 {count} 条公开默契。"
+        except ValueError as exc:
+            return str(exc)
         return None
+
+    def record_private_unsupported(self, session_id: str, event_id: str,
+                                   types: list[str], created_at: str) -> None:
+        self.db.execute("INSERT OR IGNORE INTO conversation_records "
+                        "(conversation_id,role,content,metadata,created_at) VALUES (?,'private_event','',?,?)",
+                        ("private_event_" + session_id + "_" + event_id,
+                         json_dumps({"session_id": session_id, "unsupported_types": types}), created_at))
 
     def prune_turn_traces(self, now: float | None = None) -> None:
         cutoff = (trace_timestamp() if now is None else now) - TRACE_RETENTION_SECONDS

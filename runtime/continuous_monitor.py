@@ -213,7 +213,7 @@ class ContinuousRuntimeMonitor:
         sample["fallback_triggered"] = guard["fallback_triggered"]
         return sample
 
-    def inspect_and_guard(self, now_dt: datetime | None = None) -> dict[str, Any]:
+    def inspect_and_guard(self, now_dt: datetime | None = None, *, enforce: bool = True) -> dict[str, Any]:
         dt = now_dt or self.clock()
         anomalies: list[str] = []
 
@@ -296,7 +296,7 @@ class ContinuousRuntimeMonitor:
                 anomalies.append(f"sustained_handle_leak:+{hdl_vals[-1] - hdl_vals[0]}")
 
         fallback_triggered = False
-        if anomalies:
+        if anomalies and enforce:
             snap = self.scheduler.frontend_status_snapshot(recent_limit=1)
             if not snap["autonomous_disabled"]:
                 self.scheduler.disable_autonomous(reason=";".join(anomalies)[:160])
@@ -316,6 +316,7 @@ class ContinuousRuntimeMonitor:
         until_dt: datetime,
         evaluation_mode: str = "accelerated_offline_simulation",
         real_runtime_verified: bool = False,
+        enforce_guard: bool = True,
     ) -> dict[str, Any]:
         since_str = self.scheduler._iso(since_dt)
         until_str = self.scheduler._iso(until_dt)
@@ -361,7 +362,7 @@ class ContinuousRuntimeMonitor:
         stop_ms = [float(s["stop_response_ms"]) for s in samples if s["stop_response_ms"] is not None]
         phases_covered = sorted({str(s["scenario_phase"]) for s in samples})
 
-        guard_now = self.inspect_and_guard(until_dt)
+        guard_now = self.inspect_and_guard(until_dt, enforce=enforce_guard)
         return {
             "window": window_label,
             "evaluation_mode": evaluation_mode,

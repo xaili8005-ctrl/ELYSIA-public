@@ -42,19 +42,19 @@ class AdminManager:
         return self.settings.data_dir / "self_update" / "update.lock"
 
     def list(self, *, limit: int = 20) -> list[dict[str, Any]]:
-        items = []
-        for run in self.runs.list(limit=limit):
-            request = self.requests.get(run["request_id"]) or {}
-            items.append({
-                "run_id": run["id"],
-                "request_id": run["request_id"],
-                "title": request.get("title", ""),
-                "risk": request.get("risk_level", ""),
-                "status": run["status"],
-                "started_at": run.get("started_at"),
-                "report_path": run.get("report_path"),
-            })
-        return items
+        return [self.run_summary(run) for run in self.runs.list(limit=limit)]
+
+    def run_summary(self, run: dict[str, Any]) -> dict[str, Any]:
+        request = self.requests.get(run["request_id"]) or {}
+        return {
+            "run_id": run["id"],
+            "request_id": run["request_id"],
+            "title": request.get("title", ""),
+            "risk": request.get("risk_level", ""),
+            "status": run["status"],
+            "started_at": run.get("started_at"),
+            "report_path": run.get("report_path"),
+        }
 
     def show(self, run_id: str) -> str:
         if not _ID.fullmatch(run_id):
@@ -62,9 +62,9 @@ class AdminManager:
         run = self.runs.get(run_id)
         if run is None:
             raise ValueError("更新运行不存在")
-        path = self.reports.output_dir / f"{run_id}.md"
-        if path.is_file():
-            return path.read_text(encoding="utf-8")
+        report = self.reports.read(run_id)
+        if report is not None:
+            return report
         request = self.requests.get(run["request_id"]) or {}
         return json.dumps({"run": run, "request": request}, ensure_ascii=False, indent=2)
 

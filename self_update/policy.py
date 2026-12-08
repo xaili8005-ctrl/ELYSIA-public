@@ -223,6 +223,29 @@ def _strip_git_prefix(value: str) -> str | None:
     return value
 
 
+def patch_for_worktree(diff: str, root: Path, *, reverse: bool = False) -> bytes:
+    """Encode a validated patch with hunk line endings matching its preimage."""
+    lines = diff.replace("\r\n", "\n").rstrip("\n").split("\n")
+    preimage_marker = "+++ " if reverse else "--- "
+    crlf = in_hunk = False
+    for index, line in enumerate(lines):
+        if line.startswith("diff --git "):
+            crlf = in_hunk = False
+        elif line.startswith("@@ "):
+            in_hunk = True
+        elif not in_hunk and line.startswith(preimage_marker):
+            relative = _strip_git_prefix(line[4:].split("\t", 1)[0])
+            path = resolve_repo_path(relative, root) if relative is not None else None
+            if path is not None and path.is_file():
+                content = path.read_bytes()
+                crlf = b"\r\n" in content and b"\n" not in content.replace(b"\r\n", b"")
+        elif in_hunk and crlf and line[:1] in (" ", "+", "-"):
+            no_newline = index + 1 < len(lines) and lines[index + 1].startswith("\\ No newline")
+            if not no_newline:
+                lines[index] += "\r"
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
 def _parse_patch(
     diff: str,
 ) -> tuple[ChangeMetrics, list[str], list[tuple[str, str]], str | None]:

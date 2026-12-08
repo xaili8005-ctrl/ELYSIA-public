@@ -34,6 +34,7 @@ from self_update.gate import (
 from self_update.locking import UpdateLock
 from self_update.policy import (
     changed_files,
+    patch_for_worktree,
     resolve_repo_path,
     validate_patch,
     validate_patch_paths,
@@ -428,16 +429,19 @@ class ReleaseManager:
         return run, request, diff
 
     def _run_git(
-        self, args: list[str], *, diff: str | None = None, cwd: Path | None = None,
+        self, args: list[str], *, diff: bytes | None = None, cwd: Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
+        result = subprocess.run(
             ["git", *args],
             cwd=cwd or self.settings.base_dir,
             input=diff,
             capture_output=True,
-            text=True,
             timeout=60,
             check=False,
+        )
+        return subprocess.CompletedProcess(
+            result.args, result.returncode, result.stdout.decode("utf-8", errors="replace"),
+            result.stderr.decode("utf-8", errors="replace"),
         )
 
     @staticmethod
@@ -757,14 +761,15 @@ class ReleaseManager:
                         staged.write_bytes(content)
                         if mode is not None:
                             os.chmod(staged, mode)
+                staged_patch = patch_for_worktree(diff, stage)
+                apply = ["-c", "core.autocrlf=false", "apply", "--whitespace=nowarn"]
                 checked = self._run_git(
-                    ["apply", "--whitespace=nowarn", "--check", "-"],
-                    diff=patch, cwd=stage,
+                    [*apply, "--check", "-"], diff=staged_patch, cwd=stage,
                 )
                 if checked.returncode != 0:
                     raise ReleaseError(f"正式补丁预检失败：{checked.stderr.strip()}")
                 applied = self._run_git(
-                    ["apply", "--whitespace=nowarn", "-"], diff=patch, cwd=stage,
+                    [*apply, "-"], diff=staged_patch, cwd=stage,
                 )
                 if applied.returncode != 0:
                     raise ReleaseError(f"正式补丁暂存失败：{applied.stderr.strip()}")
@@ -851,9 +856,10 @@ class ReleaseManager:
         request_id: str = "", snapshot_id: str = "",
         backend_was_running: bool = False,
     ) -> None:
-        patch = diff.rstrip("\n") + "\n"
+        patch = patch_for_worktree(diff, self.settings.base_dir, reverse=True)
         reversed_check = self._run_git(
-            ["apply", "--reverse", "--check", "-"], diff=patch,
+            ["-c", "core.autocrlf=false", "apply", "--whitespace=nowarn", "--reverse", "--check", "-"],
+            diff=patch,
         )
         if reversed_check.returncode == 0:
             return

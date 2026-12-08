@@ -12,7 +12,8 @@ from contextlib import closing
 from pathlib import Path
 
 from core.utils import now, new_id
-from memory.group_memory import ensure_group_memory_schema
+from memory.group_memory import ensure_group_memory_schema, replay_group_entry_tombstones
+from memory.public_safe_profile import ensure_public_safe_schema, replay_public_safe_tombstones
 from storage.database import Database, migrate_schema
 
 
@@ -22,6 +23,7 @@ class BackupManager:
         self.backup_dir = Path(backup_dir)
         self.backup_dir.mkdir(parents=True, exist_ok=True)
         self.last_rollback_backup: Path | None = None
+        self.after_restore = None
 
     @staticmethod
     def _table_exists(connection: sqlite3.Connection, table: str) -> bool:
@@ -213,6 +215,8 @@ class BackupManager:
         else:
             self._remove_sqlite_files(rollback_point)
             self.last_rollback_backup = None
+            if self.after_restore is not None:
+                self.after_restore()
 
     def _restore(self, backup_file: Path) -> None:
         """在跨进程独占锁内快照、准备并原子替换数据库。"""
@@ -237,6 +241,7 @@ class BackupManager:
                 tombstones = self._rows(
                     self.db._conn, "qq_group_material_tombstones"
                 )
+                public_tombstones = self._rows(self.db._conn, "owner_public_safe_tombstones")
                 personal_tombstones = self._rows(self.db._conn, "memory_tombstones")
                 revocations = {row["consent_id"]: row for row in self._rows(
                     self.db._conn, "memory_consent_revocations"
@@ -248,6 +253,9 @@ class BackupManager:
                         "revoked_at": row["revoked_at"] or row["issued_at"],
                         "actor": None,
                     })
+                fusion_breakers = self._rows(
+                    self.db._conn, "runtime_flags", "key LIKE 'memory_fusion_halted:%'",
+                )
                 by_id = {row["material_id"]: row for row in tombstones}
                 for row in terminal_rows:
                     row["input_text"] = None
@@ -273,10 +281,13 @@ class BackupManager:
                     migrate_schema(target, str(temporary))
                     self._prepare_connection(target)
                     with target:
-                        if (self._table_exists(self.db._conn, "qq_group_memory_entries")
-                                or self._table_exists(target, "qq_group_memory_entries")):
-                            ensure_group_memory_schema(self.db._conn)
-                            ensure_group_memory_schema(target)
+                        for table, ensure_schema in (
+                            ("qq_group_memory_entries", ensure_group_memory_schema),
+                            ("owner_public_safe_profiles", ensure_public_safe_schema),
+                        ):
+                            if self._table_exists(self.db._conn, table) or self._table_exists(target, table):
+                                ensure_schema(self.db._conn)
+                                ensure_schema(target)
                         self._backfill_group_safety(target)
                         self._sanitize(target)
                         # A restore must not revive an expired, revoked, or spent execution grant.
@@ -317,6 +328,22 @@ class BackupManager:
                         memory_ids.update(row["memory_id"] for row in self._rows(target, "memory_tombstones"))
                         for memory_id in memory_ids:
                             self._purge_deleted_memory(target, memory_id)
+                        if self._table_exists(target, "qq_group_memory_entries"):
+                            replay_group_entry_tombstones(target, now().isoformat())
+                        if self._table_exists(target, "owner_public_safe_profiles"):
+                            for row in public_tombstones:
+                                target.execute(
+                                    "INSERT INTO owner_public_safe_tombstones VALUES (?, ?, ?) "
+                                    "ON CONFLICT(profile_id) DO UPDATE SET "
+                                    "source_memory_id=COALESCE(excluded.source_memory_id, source_memory_id), "
+                                    "source_purged=MAX(excluded.source_purged, source_purged)",
+                                    (row["profile_id"], row["source_memory_id"], row["source_purged"]),
+                                )
+                            for row in self._rows(target, "owner_public_safe_tombstones"):
+                                if row["source_purged"] and row["source_memory_id"]:
+                                    self._purge_deleted_memory(target, row["source_memory_id"])
+                            replay_public_safe_tombstones(target)
+                        self._replace_rows(target, "runtime_flags", fusion_breakers)
                     target.execute("VACUUM")
                     if target.execute("PRAGMA foreign_key_check").fetchall():
                         raise sqlite3.IntegrityError("恢复回放后外键校验失败")

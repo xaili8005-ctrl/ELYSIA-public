@@ -227,6 +227,18 @@ class ReportWriter:
             settings.data_dir / "self_update" / "reports"
         )
 
+    def read(self, run_id: str) -> str | None:
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]+", run_id):
+            raise ValueError("非法运行 ID，无法读取报告")
+        root = self.output_dir.resolve()
+        path = root / f"{run_id}.md"
+        if path.is_symlink() or path.resolve() != path:
+            raise ValueError("报告路径超出读取边界")
+        try:
+            return path.read_text(encoding="utf-8") if path.is_file() else None
+        except FileNotFoundError:
+            return None
+
     def write(
         self,
         run: dict[str, Any],

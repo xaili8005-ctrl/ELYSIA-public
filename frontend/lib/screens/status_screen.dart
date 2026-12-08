@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:material_ui/material_ui.dart';
 
 import '../services/api_client.dart';
+import 'self_update_screen.dart';
 
 /// 主体状态界面：展示 /status 的分区快照，并提供记忆检索。
 class StatusScreen extends StatefulWidget {
@@ -110,6 +111,14 @@ class _StatusScreenState extends State<StatusScreen> {
         child: ListView(
           padding: const EdgeInsets.only(bottom: 24),
           children: <Widget>[
+            ListTile(
+              leading: const Icon(Icons.description_outlined),
+              title: const Text('自更新早报'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(builder: (_) => const SelfUpdateScreen()),
+              ),
+            ),
             if (_loading)
               const Padding(
                 padding: EdgeInsets.all(32),

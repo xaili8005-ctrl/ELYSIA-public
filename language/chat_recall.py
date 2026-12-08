@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from language.quoted_message import is_short_reference
+
 try:
     SHANGHAI = ZoneInfo("Asia/Shanghai")
 except ZoneInfoNotFoundError:
@@ -54,6 +56,54 @@ def is_recall_question(text: str) -> bool:
     return is_transcript_recall(text) or bool(RECALL_WORD.search(text) and (
         QUESTION_END.search(text) or re.search(r"什么|啥|记不记得|还记得|你记得|[？?]", text)
     ))
+
+
+GROUP_HISTORY_UNAVAILABLE = "我在私聊里查不到群聊历史，所以没法核实你问的那段群聊。"
+GROUP_MEMORY_UNAVAILABLE = "我没有保存逐字群聊记录，也没有记下与这件事相关的群内重点记忆。"
+_GROUP_SCOPE = re.compile(r"群聊|群里|群内|群中|群消息|群记录|群历史|QQ群")
+_GROUP_QUESTION_WORD = re.compile(
+    r"什么|啥|哪些|哪[件天位个次种条]|怎么|怎样|如何|为何|是否|有没有|有无|"
+    r"多少|几点|几时|几次|谁|何时|能否|能不能|可不可以|[？?]"
+)
+_GROUP_HISTORY = re.compile(
+    r"(?:群聊|聊天|群里|群内).{0,6}(?:历史|记录)|群(?:消息|历史|记录)|"
+    r"(?:发生|发|讲|讨论|说|聊)了(?:什么|啥|哪些)|聊过|说过|回顾|回放"
+)
+
+
+def is_group_history_question(text: str) -> bool:
+    if not _GROUP_SCOPE.search(text):
+        return False
+    return bool(is_transcript_recall(text) or (_GROUP_HISTORY.search(text) and (
+        QUESTION_END.search(text) or re.search(r"什么|啥|哪些|怎么|是否|有没有|[？?]|查|看|回顾|回放", text)
+    )))
+
+
+def is_group_transcript_request(text: str) -> bool:
+    return bool(_GROUP_SCOPE.search(text) and re.search(
+        r"逐字|原文|原话|流水|聊天记录|群记录|群聊历史|消息历史|历史消息|回放|"
+        r"(?:查|看|翻|导出|截图|转发).{0,12}群(?:里|内|聊)?.{0,8}(?:消息|记录)",
+        text,
+    ))
+
+
+def group_memory_question(text: str) -> bool:
+    return bool(
+        _GROUP_SCOPE.search(text)
+        and not is_group_transcript_request(text)
+        and (is_recall_question(text) or QUESTION_END.search(text) or _GROUP_QUESTION_WORD.search(text))
+    )
+
+
+def group_recall_query(text: str, quote: dict | None = None) -> str:
+    if group_memory_question(text) or is_group_transcript_request(text):
+        return text
+    if (quote and quote.get("status") == "found" and quote.get("sender") == "user"
+            and not quote.get("truncated") and is_short_reference(text)):
+        quoted = quote.get("text", "")
+        if group_memory_question(quoted) or is_group_transcript_request(quoted):
+            return quoted
+    return ""
 
 
 def stamp(value: str) -> datetime:
@@ -152,7 +202,9 @@ class ChatHistoryQuery:
 
 def factual_reply(result: dict, text: str) -> str:
     def local(value):
-        return stamp(value).astimezone(SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
+        when = stamp(value).astimezone(SHANGHAI)
+        clock = when.strftime("%H:%M:%S" if when.second else "%H:%M")
+        return f"{when.month}月{when.day}日 {clock}"
     window = f"北京时间 {local(result['start'])} 至 {local(result['end_exclusive'])}（不含结束时刻）"
     if result['user_count'] + result['assistant_count'] == 0:
         return f"查了当前会话的聊天库，{window}，那段时间没有记录。这不代表其他会话也没有。"
@@ -172,12 +224,12 @@ ABSENCE = re.compile(r"没有.{0,12}(?:记录|可查|聊过)|没(?:有)?聊过|�
 QUERY_NOT_VERIFIED = "我无法核实这个时段的聊天记录。你可以告诉我想核对的具体时间。"
 
 
-def guard_reply(reply: str, context) -> str:
+def guard_reply(reply: str, context, *, group_memory_recall: bool = False) -> str:
     result = context.chat_recall
     if result and result.get('queried'):
         return factual_reply(result, context.recall_query_text or context.request.text)
     if result is not None:
         return QUERY_NOT_VERIFIED
-    if is_recall_question(context.request.text) and ABSENCE.search(reply):
+    if not group_memory_recall and is_recall_question(context.request.text) and ABSENCE.search(reply):
         return QUERY_NOT_VERIFIED
     return reply

@@ -54,7 +54,7 @@ class Live2DTexture extends StatefulWidget {
 class _Live2DTextureState extends State<Live2DTexture> {
   static const MethodChannel _channel = MethodChannel('elysia/live2d');
 
-  /// PresentationAction → 动作组名（按模型适配；自备授权模型 仅有 Idle/TapBody）。
+  /// PresentationAction → 动作组名（按模型适配；Hiyori 仅有 Idle/TapBody）。
   static const Map<PresentationAction, String> _actionToMotionGroup =
       <PresentationAction, String>{
     PresentationAction.idle: 'Idle',

@@ -21,7 +21,7 @@ class WorkspaceError(RuntimeError):
 def _run_git(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", *args], cwd=cwd, capture_output=True, text=True,
-        check=False, timeout=30,
+        encoding="utf-8", errors="surrogateescape", check=False, timeout=30,
     )
 
 
@@ -100,6 +100,21 @@ class WorkspaceManager:
             pass
         shutil.rmtree(path, ignore_errors=True)
 
+    def _align_checkout_line_endings(self, workspace: Path) -> None:
+        tracked = self._git_runner(["ls-files", "--eol", "-z"], workspace)
+        if tracked.returncode != 0:
+            raise WorkspaceError("无法读取隔离工作区的受跟踪文件")
+        for record in tracked.stdout.split("\0"):
+            info, _, relative = record.partition("\t")
+            if not any(kind in info.split() for kind in ("w/lf", "w/crlf", "w/mixed")):
+                continue
+            target, source = workspace / relative, self.repo_root / relative
+            if any(path.resolve() != path or not path.is_file() for path in (target, source)):
+                continue
+            original, checked_out = source.read_bytes(), target.read_bytes()
+            if original != checked_out and original.replace(b"\r\n", b"\n") == checked_out.replace(b"\r\n", b"\n"):
+                target.write_bytes(original)
+
     def cleanup_path(self, path: str | Path) -> None:
         try:
             resolved = Path(path).resolve(strict=False)
@@ -143,14 +158,18 @@ class WorkspaceManager:
                         self._remove_partial_worktree(workspace_path)
             except (OSError, subprocess.SubprocessError):
                 pass
-            if mode == "directory-copy":
+            if mode == "git-worktree":
+                self._align_checkout_line_endings(workspace_path)
+            else:
                 shutil.copytree(
                     self.repo_root,
                     workspace_path,
                     ignore=self._copy_ignore,
                     symlinks=True,
                 )
-        except (OSError, subprocess.SubprocessError) as exc:
+        except (OSError, subprocess.SubprocessError, WorkspaceError) as exc:
+            if mode == "git-worktree":
+                self._remove_partial_worktree(workspace_path)
             shutil.rmtree(temp_dir, ignore_errors=True)
             raise WorkspaceError(f"无法创建隔离代码副本：{exc}") from exc
         return CodeWorkspace(
