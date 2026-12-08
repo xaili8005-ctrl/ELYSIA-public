@@ -48,10 +48,10 @@ class DreamPrivacy:
             return level in {"A2", "A3", "A4"}
         if privacy == "D1":
             return level in {"A1", "A2", "A3", "A4"}
-        return privacy == "D0" and level == "A0"
+        return privacy == "D0" and level in {"A0", "A1", "A2", "A3", "A4"}
 
     def redact(self, dream: dict[str, Any], level: str) -> dict[str, Any]:
-        if level == "A0":
+        if level == "A0" or dream.get("privacy_level") == "D0":
             return {
                 "dream_id": dream.get("dream_id"),
                 "exists": True,
@@ -124,8 +124,23 @@ class DreamRecordStore:
 
     def delete(self, dream_id: str, reason: str = "自然消退") -> None:
         self.db.execute(
-            "UPDATE dream_records SET deleted = 1, content_encrypted = NULL "
+            "UPDATE dream_records SET deleted = 1, content_encrypted = NULL, summary = NULL "
             "WHERE dream_id = ?",
+            (dream_id,),
+        )
+        echo_rows = self.db.query(
+            "SELECT echo_id FROM dream_echo_sessions WHERE dream_id = ?",
+            (dream_id,),
+        )
+        echo_ids = [row["echo_id"] for row in echo_rows]
+        if echo_ids:
+            placeholders = ", ".join("?" for _ in echo_ids)
+            self.db.execute(
+                f"DELETE FROM dream_echo_preservation WHERE echo_id IN ({placeholders})",
+                echo_ids,
+            )
+        self.db.execute(
+            "UPDATE dream_echo_sessions SET status = 'FADED' WHERE dream_id = ?",
             (dream_id,),
         )
 

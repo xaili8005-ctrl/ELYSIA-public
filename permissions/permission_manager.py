@@ -249,7 +249,12 @@ class ETLTManager:
             raise PermissionDenied("ETLT 签发需要 Guardian 知悉与安全边界确认")
         if not reason.strip():
             raise ValueError("ETLT 必须说明紧急事件依据")
-        if scope in {"*", "memory:all"} or "delete" in scope:
+        normalized = scope.strip().lower()
+        if (
+            normalized in {"*", "memory:all"}
+            or "*" in normalized
+            or any(word in normalized for word in ("delete", "write", "modify", "update"))
+        ):
             raise PermissionDenied("ETLT 不得获得无限制记忆、记忆修改或删除权限")
         return self.permissions.issue(
             subject,

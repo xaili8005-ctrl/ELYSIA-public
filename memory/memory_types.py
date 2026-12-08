@@ -88,6 +88,7 @@ class Memory:
     updated_at: str
     last_accessed_at: str | None
     access_count: int
+    scene_domain: str = "daily"
 
     @classmethod
     def from_row(cls, row: Any) -> "Memory":
@@ -123,6 +124,7 @@ class Memory:
             updated_at=data["updated_at"],
             last_accessed_at=data.get("last_accessed_at"),
             access_count=int(data["access_count"]),
+            scene_domain=data.get("scene_domain", "daily"),
         )
 
     @property
@@ -208,6 +210,7 @@ class MemoryCandidate:
     evidence: list[str] = field(default_factory=list)
     dream_id: str | None = None
     correction_target: str | None = None
+    scene_domain: str | None = None
 
 
 @dataclass(slots=True)
@@ -222,6 +225,7 @@ class RetrievedMemory:
         if self.memory.privacy_level == "D3":
             return {
                 "id": self.memory.id, "summary": "存在一段私人梦境",
+                "type": "dream", "confidence": 0.0,
                 "source_type": self.memory.source_type, "protected": True,
             }
         return {

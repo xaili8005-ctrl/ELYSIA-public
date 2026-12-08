@@ -160,31 +160,32 @@ class ComplianceManager:
         import json
 
         ticket = new_id("cmp")
-        row = self.db.query_one(
-            "SELECT value FROM runtime_flags WHERE key = 'compliance_requests'"
-        )
-        requests = json.loads(row["value"]) if row else []
-        requests.append(
-            {
-                "ticket": ticket,
-                "requester": requester,
-                "data_ref": data_ref,
-                "reason": reason,
-                "created_at": now_iso(),
-                "status": "PENDING_LEGAL_REVIEW",
-            }
-        )
-        self.db.execute(
-            "INSERT OR REPLACE INTO runtime_flags (key, value, updated_at) "
-            "VALUES ('compliance_requests', ?, ?)",
-            (json.dumps(requests, ensure_ascii=False), now_iso()),
-        )
-        if self.blackbox:
-            self.blackbox.record(
-                "compliance_request", actor=requester,
-                summary="提交独立合规数据处理申请",
-                risk="high", result=reason,
+        with self.db.transaction(immediate=True):
+            row = self.db.query_one(
+                "SELECT value FROM runtime_flags WHERE key = 'compliance_requests'"
             )
+            requests = json.loads(row["value"]) if row else []
+            requests.append(
+                {
+                    "ticket": ticket,
+                    "requester": requester,
+                    "data_ref": data_ref,
+                    "reason": reason,
+                    "created_at": now_iso(),
+                    "status": "PENDING_LEGAL_REVIEW",
+                }
+            )
+            self.db.execute(
+                "INSERT OR REPLACE INTO runtime_flags (key, value, updated_at) "
+                "VALUES ('compliance_requests', ?, ?)",
+                (json.dumps(requests, ensure_ascii=False), now_iso()),
+            )
+            if self.blackbox:
+                self.blackbox.record(
+                    "compliance_request", actor=requester,
+                    summary="提交独立合规数据处理申请",
+                    risk="high", result=reason,
+                )
         return {
             "ticket": ticket,
             "status": "PENDING_LEGAL_REVIEW",

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import random
 from collections.abc import Callable
+from datetime import datetime, timedelta
 from threading import Lock, RLock
 from typing import Any
 
@@ -19,11 +20,12 @@ from cognition.cognition_engine import CognitionEngine
 from config.settings import Settings
 from core.subject_manager import SubjectManager
 from core.subject_state import ConnectivityState, ResourceState, RuntimeState, SleepState
-from core.utils import json_dumps, json_loads, new_id, now_iso, parse_iso
+from core.utils import json_dumps, json_loads, new_id, now, now_iso, parse_iso
 from emotion.emotion_manager import EmotionManager
 from judgment.judgment_manager import JudgmentManager
 from memory.dream_memory_bridge import DreamMemoryBridge
 from memory.memory_manager import MemoryManager
+from personality.evolution import InteractionPersonalityEvolver
 from personality.personality_manager import PersonalityManager
 from sleep.dream_engine import Dream, DreamEngine
 from sleep.dream_lifecycle import (
@@ -60,6 +62,7 @@ class SleepManager:
         blackbox: BlackboxManager,
         cipher: FieldCipher | None,
         ais: Any | None = None,
+        clock: Callable[[], datetime] = now,
     ) -> None:
         self.db = db
         self.settings = settings
@@ -68,6 +71,7 @@ class SleepManager:
         self.emotion = emotion
         self.cognition = cognition
         self.personality = personality
+        self.personality_evolver = InteractionPersonalityEvolver(db, personality, blackbox)
         self.judgment = judgment
         self.blackbox = blackbox
         self.ais = ais
@@ -101,6 +105,8 @@ class SleepManager:
         self.on_resume: Callable[[dict[str, Any]], bool] | None = None
         self._session_dreams: list[Dream] = []
         self._session_candidates: list[dict[str, Any]] = []
+        self._clock = clock
+        self._realtime_plan: dict[str, Any] | None = self._load_active_realtime_plan()
 
     # ---------- 状态 ----------
     @property
@@ -112,7 +118,7 @@ class SleepManager:
         return self.state_machine.sleeping
 
     def status(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "sleep_state": self.state,
             "runtime_state": self.subject.state.runtime_state,
             "resource_state": self.subject.state.resource_state,
@@ -126,6 +132,18 @@ class SleepManager:
             "active_echoes": len(self.echo.active()),
             "note": "技术运行状态与主体睡眠状态相互独立。",
         }
+        if self._realtime_plan is not None:
+            end_dt = parse_iso(self._realtime_plan.get("planned_end_at"))
+            remaining = max(0.0, (end_dt - self._clock()).total_seconds() / 60.0)
+            payload["realtime"] = {
+                "mode": "realtime",
+                "reason": self._realtime_plan.get("reason", ""),
+                "decided_by": self._realtime_plan.get("decided_by", "elysia"),
+                "planned_minutes": self._realtime_plan.get("planned_minutes"),
+                "planned_end_at": self._realtime_plan.get("planned_end_at"),
+                "remaining_minutes": round(remaining, 1),
+            }
+        return payload
 
     def _persist_state(self) -> None:
         self.db.execute(
@@ -155,12 +173,29 @@ class SleepManager:
         )
 
     # ---------- 入睡决策 ----------
+    def _recent_memory_pressure(self) -> float:
+        last_sleep_row = self.db.query_one(
+            "SELECT ended_at FROM sleep_sessions WHERE subject_id = ? AND ended_at IS NOT NULL "
+            "ORDER BY ended_at DESC LIMIT 1",
+            (self.subject.subject_id,),
+        )
+        since_iso = (
+            last_sleep_row["ended_at"]
+            if last_sleep_row
+            else (self._clock() - timedelta(hours=24)).isoformat()
+        )
+        recent_row = self.db.query_one(
+            "SELECT COUNT(*) AS total FROM memories WHERE subject_id = ? AND created_at >= ?",
+            (self.subject.subject_id, since_iso),
+        )
+        recent_count = int(recent_row["total"]) if recent_row else 0
+        return min(1.0, recent_count / 40.0)
+
     def consider_sleep(self, *, force: bool = False) -> dict[str, Any]:
         if self.state != SleepState.AWAKE.value:
             return {"sleep": False, "reason": f"当前状态为 {self.state}，不重复入睡"}
         emotion = self.emotion.current()
-        stats = self.memory.stats()
-        memory_pressure = min(1.0, stats["total"] / 200.0)
+        memory_pressure = self._recent_memory_pressure()
         last_sleep = self._hours_since_last_sleep()
         trigger = self.trigger.evaluate(
             fatigue=1.0 - emotion.energy,
@@ -187,6 +222,87 @@ class SleepManager:
                 else "触发分数未达到阈值，爱莉希雅决定保持清醒"
             ),
         }
+
+    def today_sleep_count(self, now_dt: datetime | None = None) -> int:
+        current_dt = (now_dt or self._clock()).astimezone()
+        day_start = current_dt.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(current_dt.tzinfo)
+        rows = self.db.query(
+            "SELECT started_at FROM sleep_sessions WHERE subject_id = ? ORDER BY started_at DESC LIMIT 20",
+            (self.subject.subject_id,),
+        )
+        count = 0
+        for row in rows:
+            started = parse_iso(row["started_at"]).astimezone(current_dt.tzinfo)
+            if started >= day_start:
+                count += 1
+        return count
+
+    def last_user_message_idle_seconds(self, now_dt: datetime | None = None) -> float | None:
+        row = self.db.query_one(
+            "SELECT created_at FROM conversation_records WHERE role = 'user' "
+            "ORDER BY created_at DESC LIMIT 1"
+        )
+        if not row:
+            return None
+        current_dt = now_dt or self._clock()
+        return max(0.0, (current_dt - parse_iso(row["created_at"])).total_seconds())
+
+    def is_within_sleep_window(self, now_dt: datetime | None = None) -> bool:
+        window = (self.settings.sleep_window or "").strip()
+        if not window:
+            return True
+        try:
+            start_str, end_str = [part.strip() for part in window.split("-", 1)]
+            sh, sm = [int(x) for x in start_str.split(":", 1)]
+            eh, em = [int(x) for x in end_str.split(":", 1)]
+            start_min = sh * 60 + sm
+            end_min = eh * 60 + em
+        except (ValueError, IndexError):
+            return True
+        local_dt = (now_dt or self._clock()).astimezone()
+        cur_min = local_dt.hour * 60 + local_dt.minute
+        if start_min <= end_min:
+            return start_min <= cur_min < end_min
+        return cur_min >= start_min or cur_min < end_min
+
+    def check_auto_sleep_gates(self, now_dt: datetime | None = None) -> dict[str, Any]:
+        current_dt = now_dt or self._clock()
+        if self.sleeping or self._cycle_active or self._realtime_plan is not None:
+            return {"allowed": False, "reason": "already_sleeping"}
+        if (
+            self.subject.state.safe_mode
+            or self.subject.state.important_writes_paused
+            or (self.ais is not None and self.ais.safe_mode)
+        ):
+            return {"allowed": False, "reason": "writes_paused_or_safe_mode"}
+        if not self.is_within_sleep_window(current_dt):
+            return {"allowed": False, "reason": "outside_sleep_window"}
+        idle_seconds = self.last_user_message_idle_seconds(current_dt)
+        if idle_seconds is not None and idle_seconds < self.settings.sleep_min_idle_seconds:
+            return {
+                "allowed": False,
+                "reason": "recent_user_interaction",
+                "idle_seconds": round(idle_seconds, 1),
+            }
+        since_last = self._hours_since_last_sleep()
+        has_previous_sleep = self.db.query_one(
+            "SELECT 1 FROM sleep_sessions WHERE subject_id = ? AND ended_at IS NOT NULL LIMIT 1",
+            (self.subject.subject_id,),
+        ) is not None
+        if has_previous_sleep and since_last < self.settings.sleep_min_interval_hours:
+            return {
+                "allowed": False,
+                "reason": "cooldown_active",
+                "hours_since_last_sleep": round(since_last, 2),
+            }
+        daily_count = self.today_sleep_count(current_dt)
+        if daily_count >= max(1, int(self.settings.sleep_daily_max)):
+            return {
+                "allowed": False,
+                "reason": "daily_limit_reached",
+                "today_sleep_count": daily_count,
+            }
+        return {"allowed": True, "idle_seconds": idle_seconds, "today_sleep_count": daily_count}
 
     def _hours_since_last_sleep(self) -> float:
         row = self.db.query_one(
@@ -225,6 +341,8 @@ class SleepManager:
             with self._state_lock:
                 if self._cycle_result is not None:
                     return dict(self._cycle_result)
+                if self.cognition.memory_fusion is not None:
+                    self.cognition.memory_fusion.curate_public_profiles()
                 result = self._finish_sleep(reason="sleep_cycle_completed")
         except BaseException as error:
             with self._state_lock:
@@ -283,6 +401,142 @@ class SleepManager:
             self._event("light_sleep", "轻度整合")
         return False
 
+    def _load_active_realtime_plan(self) -> dict[str, Any] | None:
+        row = self.db.query_one(
+            "SELECT session_id, summary FROM sleep_sessions "
+            "WHERE subject_id = ? AND ended_at IS NULL ORDER BY rowid DESC LIMIT 1",
+            (self.subject.subject_id,),
+        )
+        if not row or not row["summary"]:
+            return None
+        parsed = json_loads(row["summary"], None)
+        if isinstance(parsed, dict) and parsed.get("mode") == "realtime":
+            return parsed
+        return None
+
+    def _build_realtime_plan(
+        self, planned_minutes: int, start_dt: datetime, reason: str, decided_by: str,
+    ) -> dict[str, Any]:
+        cursor = start_dt
+        phases: list[dict[str, Any]] = []
+        for idx, (phase_name, part_minutes) in enumerate(self.scheduler.plan(planned_minutes)):
+            dur = max(0, int(part_minutes))
+            phase_end = cursor + timedelta(minutes=dur)
+            phases.append({
+                "index": idx,
+                "phase": phase_name,
+                "minutes": dur,
+                "start_at": cursor.isoformat(),
+                "end_at": phase_end.isoformat(),
+                "executed": False,
+            })
+            cursor = phase_end
+        planned_end = max(cursor, start_dt + timedelta(minutes=planned_minutes))
+        return {
+            "mode": "realtime",
+            "reason": reason,
+            "decided_by": decided_by,
+            "started_at": start_dt.isoformat(),
+            "planned_minutes": planned_minutes,
+            "planned_end_at": planned_end.isoformat(),
+            "phases": phases,
+        }
+
+    def _persist_realtime_plan(self) -> None:
+        if self._realtime_plan is None or not self.session_id:
+            return
+        self.db.execute(
+            "UPDATE sleep_sessions SET summary = ? WHERE session_id = ? AND ended_at IS NULL",
+            (json_dumps(self._realtime_plan), self.session_id),
+        )
+
+    def start_realtime_sleep(
+        self, minutes: int | None = None, *, reason: str = "爱莉希雅自主睡眠",
+        decided_by: str = "elysia", now_dt: datetime | None = None,
+    ) -> dict[str, Any]:
+        current_dt = now_dt or self._clock()
+        planned_minutes = max(10, int(minutes or self.settings.default_sleep_minutes))
+        with self._state_lock:
+            if self._cycle_active or self.sleeping or self._realtime_plan is not None:
+                return {"slept": False, "reason": "当前已处于睡眠状态，不重复入睡"}
+            if self.state != SleepState.AWAKE.value:
+                return {"slept": False, "reason": f"当前状态 {self.state} 不能直接入睡"}
+            self._start_cycle(planned_minutes, reason)
+            plan = self._build_realtime_plan(planned_minutes, current_dt, reason, decided_by)
+            self._realtime_plan = plan
+            self._persist_realtime_plan()
+            return {
+                "slept": True,
+                "mode": "realtime",
+                "session_id": self.session_id,
+                "sleep_state": self.state,
+                "planned_minutes": planned_minutes,
+                "planned_end_at": plan["planned_end_at"],
+                "reason": reason,
+                "decided_by": decided_by,
+            }
+
+    def advance_realtime_sleep(self, now_dt: datetime | None = None) -> dict[str, Any]:
+        current_dt = now_dt or self._clock()
+        phase_changes: list[str] = []
+        finish_summary: dict[str, Any] | None = None
+        should_resume = False
+        awakened = False
+        with self._state_lock:
+            if self._realtime_plan is None:
+                self._realtime_plan = self._load_active_realtime_plan()
+            plan = self._realtime_plan
+            if plan is None:
+                return {"advanced": False, "awakened": False, "sleeping": self.sleeping}
+            for item in plan.get("phases", []):
+                if item.get("executed"):
+                    continue
+                if current_dt < parse_iso(item["start_at"]):
+                    break
+                sudden = self._run_phase(item["phase"])
+                item["executed"] = True
+                item["executed_at"] = current_dt.isoformat()
+                phase_changes.append(item["phase"])
+                self._persist_realtime_plan()
+                if sudden:
+                    finish_summary = self._finish_sleep(reason="噩梦惊醒", interrupted=True)
+                    self._realtime_plan = None
+                    should_resume = True
+                    awakened = True
+                    break
+            if not awakened:
+                all_done = all(item.get("executed") for item in plan.get("phases", []))
+                end_dt = parse_iso(plan["planned_end_at"])
+                if all_done and current_dt >= end_dt:
+                    if self.cognition.memory_fusion is not None:
+                        self.cognition.memory_fusion.curate_public_profiles()
+                    finish_summary = self._finish_sleep(reason="自然醒来")
+                    self._realtime_plan = None
+                    should_resume = True
+                    awakened = True
+        if should_resume:
+            resumed = self._resume_queue()
+            return {
+                "advanced": True,
+                "awakened": True,
+                "sleeping": self.sleeping,
+                "phase_changes": phase_changes,
+                "resumed_messages": resumed,
+                "summary": finish_summary,
+            }
+        remaining = max(
+            0.0,
+            (parse_iso(plan["planned_end_at"]) - current_dt).total_seconds() / 60.0,
+        )
+        return {
+            "advanced": bool(phase_changes),
+            "awakened": False,
+            "sleeping": self.sleeping,
+            "phase_changes": phase_changes,
+            "sleep_state": self.state,
+            "remaining_minutes": round(remaining, 1),
+        }
+
     def _close_unfinished_sleep(self, reason: str) -> bool:
         with self.db.transaction(immediate=True):
             ended_at = now_iso()
@@ -291,6 +545,7 @@ class SleepManager:
                 "interruption = 1 WHERE subject_id = ? AND ended_at IS NULL",
                 (ended_at, reason, self.subject.subject_id),
             ).rowcount
+            self._realtime_plan = None
             if self.state == SleepState.AWAKE.value and not closed:
                 return False
             self.state_machine.force(SleepState.AWAKE.value, reason)
@@ -298,9 +553,31 @@ class SleepManager:
             self._persist_state()
             return True
 
-    def reconcile_on_startup(self) -> bool:
+    def reconcile_on_startup(self, now_dt: datetime | None = None) -> bool:
+        current_dt = now_dt or self._clock()
         with self._state_lock:
-            return not self._cycle_active and self._close_unfinished_sleep("interrupted_on_restart")
+            if self._cycle_active:
+                return False
+            plan = self._load_active_realtime_plan()
+            if plan is not None:
+                row = self.db.query_one(
+                    "SELECT session_id FROM sleep_sessions WHERE subject_id = ? AND ended_at IS NULL "
+                    "ORDER BY rowid DESC LIMIT 1",
+                    (self.subject.subject_id,),
+                )
+                self.session_id = row["session_id"] if row else self.session_id
+                self._realtime_plan = plan
+                if current_dt < parse_iso(plan["planned_end_at"]):
+                    if self.state == SleepState.AWAKE.value:
+                        executed_phases = [p["phase"] for p in plan.get("phases", []) if p.get("executed")]
+                        target = executed_phases[-1] if executed_phases else SleepState.LIGHT_SLEEP.value
+                        self.state_machine.force(target, "restart_recovered_realtime_sleep")
+                        self._persist_state()
+                    return True
+                # Already past planned end time while offline: finalize cleanly.
+                result = self.advance_realtime_sleep(current_dt)
+                return not result.get("awakened", False)
+            return self._close_unfinished_sleep("interrupted_on_restart")
 
     def _dream_phase(self) -> dict[str, Any]:
         if not self.settings.dream_enabled or random.random() < 0.25:
@@ -399,11 +676,20 @@ class SleepManager:
             self._event("sleep_ended", reason)
             if self.ais is not None:
                 self.ais.confirm_after_change("睡眠整合与醒来后的受控状态")
+        try:
+            with self.subject.important_write_guard() as writes_allowed:
+                if writes_allowed:
+                    summary["personality_evolution"] = self.personality_evolver.reflect()
+                    if summary["personality_evolution"].get("evolved") and self.ais is not None:
+                        self.ais.confirm_after_change("睡眠整合日常相处人格渐进演化")
+        except Exception:
+            summary["personality_evolution"] = {"evolved": False, "reason": "error", "changes": []}
         self._cycle_result = summary
         return summary
 
     def wake(self, *, reason: str = "自主醒来") -> dict[str, Any]:
         with self._state_lock:
+            self._realtime_plan = None
             if self.state == SleepState.AWAKE.value:
                 woke = self._close_unfinished_sleep("orphan_closed_on_wake")
                 result = {"woke": woke, "reason": reason if woke else "当前未处于睡眠状态"}
@@ -484,6 +770,7 @@ class SleepManager:
             )
             self.state_machine.force(SleepState.SUDDEN_AWAKENING.value, "E3 紧急唤醒")
             self._persist_state()
+            self._realtime_plan = None
             result = self._finish_sleep(reason=f"E3 紧急唤醒：{reason}", interrupted=True)
             result.update(woke=True, level=level, minimal_scope=True)
         result["resumed_messages"] = self._resume_queue()
@@ -600,7 +887,16 @@ class SleepManager:
         return self.reality.validate_claim(content_id)
 
     def integrate_idea(self, idea: str, dream_id: str, *, accept: bool) -> dict[str, Any]:
-        return self.integration.evaluate(idea, dream_id, accept=accept)
+        if not accept:
+            return self.integration.evaluate(idea, dream_id, accept=False)
+        with self.subject.important_write_guard() as writes_allowed:
+            if self.subject.state.safe_mode or not writes_allowed:
+                raise PermissionError("当前处于安全模式或禁止重要写入，拒绝纳入梦境派生经验")
+            with self.db.transaction(immediate=True):
+                result = self.integration.evaluate(idea, dream_id, accept=True)
+                if result.get("memory") and self.ais is not None:
+                    self.ais.confirm_after_change("梦境派生经验纳入")
+                return result
 
     # ---------- 醒来后的自主选择 ----------
     def post_awakening_review(self) -> dict[str, Any]:

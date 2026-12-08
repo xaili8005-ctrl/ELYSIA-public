@@ -93,12 +93,19 @@ _TRANSIENT_EMOTION = re.compile(
     r"^(?:(?:我)?(?:今天|现在|刚刚|刚才|这会儿)?(?:好|太|真|超|有点)?"
     r"(?:困|累|烦死?|饿死?|气死?|郁闷|无语|崩溃|开心|激动)[啊呀啦了！!。~～,， ]*)+$"
 )
+_GROUP_SPEECH_PREFIX = re.compile(
+    r"^(?:(?:爱莉希雅|爱莉)(?:[，,:：。！!、\s]+|(?=我))|"
+    r"(?:你好|早上好|晚上好|嗨)[，,:：。！!、\s]+|"
+    r"(?:其实|顺便说一下|顺便说下|顺便一提|对了|话说)[，,:：。！!、\s]*)+"
+)
 _COMMITMENT_PATTERN = re.compile(
-    r"(?:约定|约好|记得提醒|周[一二三四五六日天]|明天|后天|下周|\d{1,2}月\d{1,2}[日号]|\d{1,2}:\d{2}|今晚|明早).*"
+    r"(?:^(?:(?:我们|咱们|大家)(?:就|都|已经)?\s*)?(?:说好|定好)|约定|约好|记得提醒|"
+    r"周[一二三四五六日天]|明天|后天|下周|\d{1,2}月\d{1,2}[日号]|\d{1,2}:\d{2}|今晚|明早).*"
     r"(?:一起|开会|复盘|联机|提交|交稿|讨论|见|提醒|对账|演练)"
 )
 _PREFERENCE_PATTERN = re.compile(
-    r"^我(?:平时|一直|一向|通常|从来|现在|目前)?(不)?(喜欢|爱吃|爱喝|爱用|吃|喝|习惯|偏好)(.+)$"
+    r"^我\s*(?:平时|一直|一向|通常|从来|现在|目前)?\s*(不)?"
+    r"(喜欢|讨厌|最爱|爱吃|爱喝|爱用|爱玩|爱|习惯|偏好|吃|喝|玩(?![了过着]))(.+)$"
 )
 _SCHEDULE_QUERY_HINTS = ("约定", "安排", "什么时候", "几点", "周几", "计划", "复盘", "开会", "联机", "交稿", "提醒")
 _RAW_ID_DIGITS = re.compile(r"(?<!\d)\d{6,20}(?!\d)")
@@ -170,6 +177,48 @@ def derive_member_key(group_key: str, raw_user_id: int | str, id_key: str) -> st
     return hmac.new(id_key.encode("utf-8"), payload, hashlib.sha256).hexdigest()[:32]
 
 
+def derive_person_key(raw_user_id: int | str, id_key: str) -> str:
+    if not isinstance(id_key, str) or len(id_key) < 16:
+        raise GroupMemoryError("人物标识派生密钥未配置或强度不足")
+    raw = str(raw_user_id).strip()
+    if not re.fullmatch(r"[1-9][0-9]{0,19}", raw):
+        raise GroupMemoryError("成员账号格式无效")
+    return hmac.new(
+        id_key.encode("utf-8"), b"qq-person:" + raw.encode("ascii"), hashlib.sha256
+    ).hexdigest()[:32]
+
+
+def ensure_group_memory_schema(connection) -> None:
+    for statement in GROUP_MEMORY_SCHEMA.strip().split(";"):
+        if statement.strip():
+            connection.execute(statement)
+    columns = {column[1] for column in connection.execute("PRAGMA table_info(qq_group_memory_entries)")}
+    if "person_key" not in columns:
+        connection.execute("ALTER TABLE qq_group_memory_entries ADD COLUMN person_key TEXT NOT NULL DEFAULT ''")
+    if "is_owner" not in columns:
+        connection.execute(
+            "ALTER TABLE qq_group_memory_entries ADD COLUMN is_owner INTEGER NOT NULL DEFAULT 0 "
+            "CHECK (is_owner IN (0, 1))"
+        )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_qq_group_memory_owner "
+        "ON qq_group_memory_entries(is_owner, status, person_key)"
+    )
+
+
+def replay_group_entry_tombstones(connection, stamp: str) -> int:
+    connection.execute(
+        "DELETE FROM qq_group_memory_entries WHERE memory_id IS NULL AND entry_id IN ("
+        "SELECT substr(material_id, 8) FROM qq_group_material_tombstones WHERE "
+        "substr(material_id, 1, 7)='gentry:' AND memory_id IS NULL)"
+    )
+    return connection.execute(
+        "UPDATE qq_group_memory_entries SET status='RETRACTED', updated_at=? "
+        "WHERE status<>'RETRACTED' AND memory_id IN (SELECT memory_id FROM qq_group_material_tombstones)",
+        (stamp,),
+    ).rowcount
+
+
 def sanitize_display_hint(name: str, *, raw_ids: tuple[str, ...] = ()) -> str:
     cleaned = " ".join(str(name or "").split()).strip()
     for raw in raw_ids:
@@ -195,6 +244,7 @@ def classify_group_utterance(
     explicit_commitment_due: str | None = None,
 ) -> AdmissionDecision:
     value = " ".join(str(text or "").split()).strip().rstrip("。！! ")
+    value = _GROUP_SPEECH_PREFIX.sub("", value)
     if not value:
         return AdmissionDecision(
             False, "QUARANTINED", "PENDING_CANDIDATE", "", "", reason="empty_input"
@@ -256,7 +306,8 @@ def classify_group_utterance(
         verb = pref_match.group(2)
         obj = pref_match.group(3).strip()
         # 过滤掉带假设/转折尾巴的句子
-        if any(marker in obj for marker in ("如果", "假如", "不过偶尔", "开玩笑", "别人说")):
+        if (negated and verb == "讨厌"
+                or any(marker in obj for marker in ("如果", "假如", "不过偶尔", "开玩笑", "别人说"))):
             return AdmissionDecision(
                 False,
                 "PENDING_CONFIRMATION",
@@ -265,8 +316,8 @@ def classify_group_utterance(
                 f"pref:{obj[:20]}",
                 reason="ambiguous_preference_clause",
             )
-        canonical_obj = re.sub(r"^吃(.+)$", r"\1", obj) if verb in {"喜欢", "爱吃"} else obj
-        polarity = "negative" if negated else "positive"
+        canonical_obj = re.sub(r"^吃(.+)$", r"\1", obj) if verb in {"喜欢", "爱吃", "讨厌", "最爱", "爱"} else obj
+        polarity = "negative" if negated or verb == "讨厌" else "positive"
         statement = f"该成员{'不' if negated else ''}{verb}{obj}"
         return AdmissionDecision(
             True,
@@ -305,12 +356,6 @@ def classify_group_utterance(
     )
 
 
-def ensure_group_memory_schema(connection) -> None:
-    for statement in GROUP_MEMORY_SCHEMA.strip().split(";"):
-        if statement.strip():
-            connection.execute(statement)
-
-
 class GroupMemoryStore:
     """Isolated Phase 4 group memory store & scope-first retriever."""
 
@@ -322,6 +367,7 @@ class GroupMemoryStore:
         blackbox: BlackboxManager | None = None,
         *,
         id_key: str,
+        owner_person_key: str = "",
         clock: Callable[[], datetime] | None = None,
         pending_ttl_days: int = 7,
         default_validity_days: int = 90,
@@ -333,6 +379,7 @@ class GroupMemoryStore:
         self.memory = memory_manager
         self.blackbox = blackbox
         self.id_key = id_key
+        self.owner_person_key = owner_person_key if re.fullmatch(r"[0-9a-f]{32}", owner_person_key) else ""
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.pending_ttl_days = max(1, int(pending_ttl_days))
         self.default_validity_days = max(1, int(default_validity_days))
@@ -346,8 +393,13 @@ class GroupMemoryStore:
         self._ensure_schema()
 
     def _ensure_schema(self) -> None:
-        with self.db.transaction() as connection:
+        with self.db.transaction(immediate=True) as connection:
             ensure_group_memory_schema(connection)
+
+    def _identify(self, raw_user_id: int | str) -> tuple[str, int]:
+        person_key = derive_person_key(raw_user_id, self.id_key)
+        is_owner = int(bool(self.owner_person_key) and hmac.compare_digest(person_key, self.owner_person_key))
+        return person_key, is_owner
 
     @staticmethod
     def _iso(dt: datetime) -> str:
@@ -390,12 +442,13 @@ class GroupMemoryStore:
     ) -> dict[str, Any]:
         group_key = derive_group_key(raw_group_id, self.id_key)
         member_key = derive_member_key(group_key, raw_user_id, self.id_key)
+        identity = self._identify(raw_user_id)
         raw_ids = (str(raw_group_id).strip(), str(raw_user_id).strip())
         hint = sanitize_display_hint(display_name, raw_ids=raw_ids)
         scrubbed_text = scrub_raw_identities(text, raw_ids=raw_ids)
 
         # 检查是否是明确纠正短语
-        dialogue = classify_dialogue(scrubbed_text)
+        dialogue = classify_dialogue(_GROUP_SPEECH_PREFIX.sub("", scrubbed_text))
         if dialogue.kind == "correction" and dialogue.claim:
             return self.correct_preference(
                 raw_group_id=raw_group_id,
@@ -437,14 +490,14 @@ class GroupMemoryStore:
                     (entry_id, memory_id, group_key, member_key, display_hint,
                      semantic_type, polarity, topic_key, disclosure_scope, status,
                      commitment_status, due_at, valid_until, helpful_uses,
-                     independent_count, version, created_at, updated_at)
+                     independent_count, version, created_at, updated_at, person_key, is_owner)
                     VALUES (?, NULL, ?, ?, ?, 'PENDING_CANDIDATE', ?, ?, ?, 'PENDING_CONFIRMATION',
-                            NULL, NULL, ?, 0, ?, 1, ?, ?)
+                            NULL, NULL, ?, 0, ?, 1, ?, ?, ?, ?)
                     """,
                     (
                         entry_id, group_key, member_key, hint,
                         decision.polarity, decision.topic_key, decision.disclosure_scope,
-                        expires_str, max(1, int(independent_occurrences)), now_str, now_str,
+                        expires_str, max(1, int(independent_occurrences)), now_str, now_str, *identity,
                     ),
                 )
             return {
@@ -463,8 +516,13 @@ class GroupMemoryStore:
             "WHERE group_key = ? AND member_key = ? AND topic_key = ? AND status = 'ACTIVE'",
             (group_key, member_key, decision.topic_key),
         )
-        if existing and decision.semantic_type == "STABLE_PREFERENCE":
-            if existing["polarity"] == decision.polarity:
+        if existing:
+            if decision.semantic_type != "STABLE_PREFERENCE" or existing["polarity"] == decision.polarity:
+                if (existing["person_key"], existing["is_owner"]) != identity:
+                    self.db.execute(
+                        "UPDATE qq_group_memory_entries SET person_key=?, is_owner=? WHERE entry_id=?",
+                        (*identity, existing["entry_id"]),
+                    )
                 return {
                     "stored": True,
                     "deduplicated": True,
@@ -479,6 +537,7 @@ class GroupMemoryStore:
                 decision=decision,
                 display_hint=hint,
                 now_dt=now_dt,
+                identity=identity,
             )
 
         ttl_days = validity_days if validity_days is not None else self.default_validity_days
@@ -490,6 +549,7 @@ class GroupMemoryStore:
         summary = f"[{decision.semantic_type}] {statement[:80]}"
         scope_tags = [
             GROUP_LEARNING_SCOPE,
+            f"context:qq_member:{member_key}",
             f"scope:qq_group:{group_key}",
             f"scope:qq_member:{member_key}",
             f"gmem_type:{decision.semantic_type}",
@@ -527,14 +587,14 @@ class GroupMemoryStore:
                 (entry_id, memory_id, group_key, member_key, display_hint,
                  semantic_type, polarity, topic_key, disclosure_scope, status,
                  commitment_status, due_at, valid_until, helpful_uses,
-                 independent_count, version, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, 0, ?, 1, ?, ?)
+                 independent_count, version, created_at, updated_at, person_key, is_owner)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, 0, ?, 1, ?, ?, ?, ?)
                 """,
                 (
                     entry_id, memory.id, group_key, member_key, hint,
                     decision.semantic_type, decision.polarity, decision.topic_key,
                     decision.disclosure_scope, commitment_status, due_at, valid_until,
-                    max(1, int(independent_occurrences)), now_str, now_str,
+                    max(1, int(independent_occurrences)), now_str, now_str, *identity,
                 ),
             )
         self._summary_cache[memory.id] = summary
@@ -557,6 +617,7 @@ class GroupMemoryStore:
         decision: AdmissionDecision,
         display_hint: str,
         now_dt: datetime,
+        identity: tuple[str, int],
     ) -> dict[str, Any]:
         now_str = self._iso(now_dt)
         old_memory_id = previous_entry["memory_id"]
@@ -564,6 +625,7 @@ class GroupMemoryStore:
         valid_until = self._iso(now_dt + timedelta(days=self.default_validity_days))
         scope_tags = [
             GROUP_LEARNING_SCOPE,
+            f"context:qq_member:{previous_entry['member_key']}",
             f"scope:qq_group:{previous_entry['group_key']}",
             f"scope:qq_member:{previous_entry['member_key']}",
             f"gmem_type:{decision.semantic_type}",
@@ -571,30 +633,30 @@ class GroupMemoryStore:
             f"gmem_polarity:{decision.polarity}",
             "context:correction",
         ]
-        new_memory = self.memory.write(MemoryCandidate(
-            content=decision.normalized_statement,
-            mem_type=MemoryType.USER.value,
-            source_type=SourceType.USER_PROVIDED.value,
-            summary=f"[{decision.semantic_type}] {decision.normalized_statement[:80]}",
-            source_ref=f"qq_group:{previous_entry['group_key']}:{previous_entry['member_key']}",
-            confidence=0.60,
-            importance=0.68,
-            context_score=0.65,
-            stability=0.75,
-            personal=0.30,
-            emotion=0.0,
-            quality=0.70,
-            protection_level=ProtectionLevel.NORMAL.value,
-            privacy_level="sensitive",
-            tags=scope_tags,
-            evidence=[f"supersedes:{old_memory_id}"],
-        ))
-        self.db.execute(
-            "UPDATE memories SET created_at = ?, updated_at = ?, version = ? WHERE id = ?",
-            (now_str, now_str, new_version, new_memory.id),
-        )
         new_entry_id = new_id("gme")
         with self.db.transaction(immediate=True):
+            new_memory = self.memory.write(MemoryCandidate(
+                content=decision.normalized_statement,
+                mem_type=MemoryType.USER.value,
+                source_type=SourceType.USER_PROVIDED.value,
+                summary=f"[{decision.semantic_type}] {decision.normalized_statement[:80]}",
+                source_ref=f"qq_group:{previous_entry['group_key']}:{previous_entry['member_key']}",
+                confidence=0.60,
+                importance=0.68,
+                context_score=0.65,
+                stability=0.75,
+                personal=0.30,
+                emotion=0.0,
+                quality=0.70,
+                protection_level=ProtectionLevel.NORMAL.value,
+                privacy_level="sensitive",
+                tags=scope_tags,
+                evidence=[f"supersedes:{old_memory_id}"],
+            ))
+            self.db.execute(
+                "UPDATE memories SET created_at = ?, updated_at = ?, version = ? WHERE id = ?",
+                (now_str, now_str, new_version, new_memory.id),
+            )
             if old_memory_id:
                 self.memory.archive(old_memory_id, reason=f"被新版本 {new_memory.id} 纠正替代")
                 old_mem = self.memory.get(old_memory_id)
@@ -614,17 +676,22 @@ class GroupMemoryStore:
                 (entry_id, memory_id, group_key, member_key, display_hint,
                  semantic_type, polarity, topic_key, disclosure_scope, status,
                  commitment_status, due_at, valid_until, supersedes, helpful_uses,
-                 independent_count, version, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', NULL, NULL, ?, ?, 0, 1, ?, ?, ?)
+                 independent_count, version, created_at, updated_at, person_key, is_owner)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', NULL, NULL, ?, ?, 0, 1, ?, ?, ?, ?, ?)
                 """,
                 (
                     new_entry_id, new_memory.id, previous_entry["group_key"],
                     previous_entry["member_key"], display_hint,
                     decision.semantic_type, decision.polarity, decision.topic_key,
                     decision.disclosure_scope, valid_until, previous_entry["entry_id"],
-                    new_version, now_str, now_str,
+                    new_version, now_str, now_str, *identity,
                 ),
             )
+        self.memory._store_vector(
+            new_memory.id,
+            decision.normalized_statement,
+            expected_version=new_version,
+        )
         self._invalidate_caches()
         return {
             "stored": True,
@@ -671,6 +738,7 @@ class GroupMemoryStore:
             decision=decision,
             display_hint=hint,
             now_dt=self.clock(),
+            identity=self._identify(raw_user_id),
         )
 
     def retract_memory(self, memory_id: str, *, authorized_by: str = "member_request") -> dict[str, Any]:
@@ -713,21 +781,8 @@ class GroupMemoryStore:
         """Replays tombstones onto qq_group_memory_entries & clears caches after DB restore."""
         self._invalidate_caches()
         self._ensure_schema()
-        now_str = self._iso(self.clock())
-        rows = self.db.query(
-            "SELECT memory_id FROM qq_group_material_tombstones WHERE memory_id IS NOT NULL"
-        )
-        retracted_ids = [str(r["memory_id"]) for r in rows if r["memory_id"]]
-        updated = 0
-        with self.db.transaction(immediate=True):
-            for mid in retracted_ids:
-                cur = self.db.execute(
-                    "UPDATE qq_group_memory_entries SET status = 'RETRACTED', updated_at = ? "
-                    "WHERE memory_id = ? AND status != 'RETRACTED'",
-                    (now_str, mid),
-                )
-                updated += cur.rowcount
-        return updated
+        with self.db.transaction(immediate=True) as connection:
+            return replay_group_entry_tombstones(connection, self._iso(self.clock()))
 
     def update_commitment_status(self, memory_id: str, status: str) -> dict[str, Any]:
         if status not in {"COMPLETED", "CANCELLED"}:
@@ -759,19 +814,19 @@ class GroupMemoryStore:
         """Increments helpful_uses only for distinct real helpful answers, never model self-echo."""
         if from_model_self_echo or not evidence_turn_id or not evidence_turn_id.strip():
             return False
-        row = self.db.query_one(
-            "SELECT * FROM qq_group_memory_entries WHERE memory_id = ? AND status = 'ACTIVE'",
-            (memory_id,),
-        )
-        if row is None:
-            return False
         turn_hash = hashlib.sha256(evidence_turn_id.strip().encode("utf-8")).hexdigest()[:16]
-        seen: list[str] = json_loads(row["helpful_turn_hashes"], []) or []
-        if turn_hash in seen:
-            return False
-        seen = (seen + [turn_hash])[-50:]
         now_str = self._iso(self.clock())
         with self.db.transaction(immediate=True):
+            row = self.db.query_one(
+                "SELECT * FROM qq_group_memory_entries WHERE memory_id = ? AND status = 'ACTIVE'",
+                (memory_id,),
+            )
+            if row is None:
+                return False
+            seen: list[str] = json_loads(row["helpful_turn_hashes"], []) or []
+            if turn_hash in seen:
+                return False
+            seen = (seen + [turn_hash])[-50:]
             self.db.execute(
                 "UPDATE qq_group_memory_entries SET helpful_uses = helpful_uses + 1, "
                 "helpful_turn_hashes = ?, updated_at = ? WHERE entry_id = ?",
@@ -886,7 +941,6 @@ class GroupMemoryStore:
             derive_member_key(group_key, raw_user_id, self.id_key)
             if raw_user_id is not None else None
         )
-        now_dt = self.clock()
 
         # 第一步：先按范围（群 + 成员披露权限 + 活动状态）过滤，绝不先全库扫相似度
         if candidate_loader is not None:
@@ -925,9 +979,19 @@ class GroupMemoryStore:
                     )
                 ]
 
+        selected = self.rank_rows(scoped_rows, query, purpose=purpose, limit=limit, min_relevance=min_relevance)
+        self._enforce_boundary_invariants(
+            selected, expected_group_key=group_key, expected_member_key=member_key,
+        )
+        return selected
+
+    def rank_rows(
+        self, scoped_rows: list[dict[str, Any]], query: str, *,
+        purpose: str = "group_reply", limit: int = 3, min_relevance: float = 0.25,
+    ) -> list[GroupMemoryHit]:
         if not scoped_rows:
             return []
-
+        now_dt = self.clock()
         # 剔除展示昵称词面干扰：同名“小明”不能靠昵称重合命中另一人的记忆
         hint_tokens: set[str] = set()
         for row in scoped_rows:
@@ -953,6 +1017,12 @@ class GroupMemoryStore:
             phrase in query for phrase in ("有什么约定", "约定了什么", "哪些约定", "近期约定")
         )
         effective_query = query
+        if self.settings.memory_fusion_enabled:
+            effective_query = re.sub(
+                r"群聊|群里|群内|群中|群消息|说过|提到|讨论过|讨论了|记不记得|还记得|"
+                r"约定(?:了)?|记下(?:的)?|哪些|什么|有没有|是不是|吗[？?。]?$",
+                " ", effective_query,
+            ).strip()
         if not is_schedule_query:
             effective_query = re.sub(
                 r"(?:明天|后天|今天|今晚|明早|昨晚|昨天|最近|近期|这周[一二三四五六日天]?|下周[一二三四五六日天]?|"
@@ -969,6 +1039,9 @@ class GroupMemoryStore:
             and (len(t) >= 2 or t not in noisy_single_chars)
             and (is_schedule_query or t not in schedule_generic_bigrams)
         }
+        vector_sims = self.memory._vector_similarities(
+            effective_query, memory_ids=[row["memory_id"] for row in scoped_rows],
+        ) if self.settings.memory_fusion_enabled and q_tokens else {}
 
         # 文档频率与词面相关性（仅在已通过范围过滤的子集内计算）
         import math
@@ -1022,6 +1095,9 @@ class GroupMemoryStore:
                 relevance = clamp(overlap / denom)
             else:
                 relevance = 0.0
+            similarity = vector_sims.get(row["memory_id"], 0.0)
+            if similarity >= 0.70:
+                relevance = max(relevance, min(0.9, similarity))
 
             if (
                 is_explicit_commitment_list
@@ -1084,12 +1160,4 @@ class GroupMemoryStore:
             preliminary.append(((priority_tier, combined_score), hit))
 
         preliminary.sort(key=lambda item: item[0], reverse=True)
-        selected = [item[1] for item in preliminary[: max(1, int(limit))]]
-
-        # 第三步：返回前强校验范围不变量，任何越界立即熔断整个检索器
-        self._enforce_boundary_invariants(
-            selected,
-            expected_group_key=group_key,
-            expected_member_key=member_key,
-        )
-        return selected
+        return [item[1] for item in preliminary[: max(1, int(limit))]]

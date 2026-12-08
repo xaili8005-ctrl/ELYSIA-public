@@ -256,6 +256,111 @@ class SleepDreamTests(unittest.TestCase):
         for row in rows:
             self.assertNotIn(dream.summary, row["summary"])
 
+    def test_realtime_sleep_progression_queue_and_startup_recovery(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from core.subject_state import SleepState
+
+        t0 = datetime(2026, 12, 6, 23, 0, tzinfo=timezone.utc)
+        resumed_texts: list[str] = []
+        self.sleep.on_resume = lambda entry: resumed_texts.append(entry["text"]) or True
+        started = self.sleep.start_realtime_sleep(60, reason="夜深想睡", now_dt=t0)
+        self.assertTrue(started["slept"])
+        self.assertTrue(self.sleep.sleeping)
+
+        # 普通消息进入排队，不打断真实睡眠
+        queued = self.elysia.chat("晚安，明天见", priority="E1")
+        self.assertTrue(queued["queued"])
+        self.assertFalse(queued["woke"])
+        self.assertTrue(self.sleep.sleeping)
+
+        # 进程重启时若未到期，应保留真实睡眠状态
+        self.assertTrue(self.sleep.reconcile_on_startup(now_dt=t0 + timedelta(minutes=10)))
+        self.assertTrue(self.sleep.sleeping)
+
+        # 推进到深睡阶段但未到结束时间，仍处于睡眠中
+        mid = self.sleep.advance_realtime_sleep(t0 + timedelta(minutes=20))
+        self.assertFalse(mid["awakened"])
+        self.assertTrue(self.sleep.sleeping)
+        self.assertIn(SleepState.DEEP_SLEEP.value, mid["phase_changes"])
+
+        # 推进到计划结束时间，自然醒来并恢复排队消息
+        done = self.sleep.advance_realtime_sleep(t0 + timedelta(minutes=65))
+        self.assertTrue(done["awakened"])
+        self.assertFalse(self.sleep.sleeping)
+        self.assertEqual(done["resumed_messages"], 1)
+        self.assertEqual(resumed_texts, ["晚安，明天见"])
+
+    def test_autonomous_sleep_decision_respects_gates_and_real_model(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import PropertyMock, patch
+        from model.model_adapter import ModelResponse
+
+        t0 = datetime(2026, 12, 6, 23, 30, tzinfo=timezone.utc)
+        # mock_mode 下绝不伪造入睡决定
+        res_mock = self.elysia.auto_sleep_check(now_dt=t0)
+        self.assertTrue(res_mock["checked"])
+        self.assertFalse(res_mock["slept"])
+        self.assertEqual(res_mock["decision"]["decided_by"], "model_unavailable")
+
+        # 模拟真实模型返回“想睡 45 分钟”
+        fake_resp = ModelResponse(
+            text='{"sleep": true, "minutes": 45, "reason": "有点困了", "goodnight_note": "晚安"}',
+            provider="deepseek",
+            model="deepseek-chat",
+            latency_ms=12,
+            fallback=False,
+        )
+        with (
+            patch.object(type(self.harness.system.model), "mock_mode", new_callable=PropertyMock, return_value=False),
+            patch.object(self.harness.system.model, "generate", return_value=fake_resp),
+        ):
+            dry = self.elysia.auto_sleep_check(dry_run=True, now_dt=t0)
+            self.assertTrue(dry["checked"])
+            self.assertFalse(dry["slept"])
+            self.assertTrue(dry["decision"]["sleep"])
+
+            real = self.elysia.auto_sleep_check(dry_run=False, now_dt=t0)
+            self.assertTrue(real["slept"])
+            self.assertTrue(self.sleep.sleeping)
+            self.assertEqual(real["session"]["planned_minutes"], 45)
+
+        # 醒来后在冷却期内应被前置门控短路拦截，不调用模型
+        self.sleep.wake(reason="测试唤醒")
+        with patch.object(self.harness.system.model, "generate", side_effect=AssertionError("should not call")):
+            gated = self.elysia.auto_sleep_check(now_dt=t0 + timedelta(minutes=30))
+            self.assertFalse(gated["checked"])
+            self.assertEqual(gated["gate"]["reason"], "cooldown_active")
+
+    def test_heartbeat_sleep_and_http_api_privacy(self) -> None:
+        from core.heartbeat import Heartbeat
+        from server.http_api import ElysiaHTTPServer
+
+        clock_val = [0.0]
+        beat = Heartbeat(
+            self.harness.system,
+            sleep_interval=60,
+            dream_echo_interval=120,
+            monotonic=lambda: clock_val[0],
+        )
+        dream = make_dream(dream_id="dream_api_d3", privacy_level="D3", summary="绝密D3梦境正文")
+        self.sleep.store.save(dream)
+        self.sleep.echo.create(dream, half_life_hours=18.0)
+
+        clock_val[0] = 125.0
+        tick_res = beat.tick()
+        self.assertIn("sleep_check", tick_res)
+        self.assertIn("dream_echo_decay", tick_res)
+
+        api = ElysiaHTTPServer(self.harness.system, port=0)
+        code_status, payload_status = api.handle_sleep_status()
+        self.assertEqual(code_status, 200)
+        self.assertIn("sleep_state", payload_status)
+
+        code_dreams, payload_dreams = api.handle_dreams(10)
+        self.assertEqual(code_dreams, 200)
+        for item in payload_dreams["dreams"]:
+            self.assertNotIn("绝密D3梦境正文", str(item))
+
 
 if __name__ == "__main__":
     unittest.main()

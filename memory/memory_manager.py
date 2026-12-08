@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import logging
+import re
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from config.settings import Settings
@@ -37,6 +39,7 @@ from memory.memory_types import (
     RetrievedMemory,
     SourceType,
 )
+from memory.scene_recall import DOMAINS, scene_for
 from mfrs.retention_engine import (
     LifecycleManager,
     ReinforcementPolicy,
@@ -82,6 +85,10 @@ class MemorySourceValidator:
         base = SOURCE_TRUST.get(resolved_source, 0.3)
         resolved_confidence = clamp((base + clamp(confidence)) / 2)
         return resolved_source, resolved_confidence, tags, notes
+
+
+class StaleMemoryWriteError(RuntimeError):
+    """The source lifecycle or version changed before a derived write."""
 
 
 class MemoryManager:
@@ -150,21 +157,40 @@ class MemoryManager:
                     "记忆向量写入失败 count=%d error=%s", count, type(exc).__name__
                 )
 
-    def _vector_similarities(self, query: str) -> dict[str, float]:
-        """查询向量与全库向量的余弦相似度映射；无向量层时返回空。"""
-        if self.embeddings is None:
+    def _vector_similarities(self, query: str, *, memory_ids: list[str] | None = None,
+                             propagate_error: bool = False, recall_metrics: dict | None = None) -> dict[str, float]:
+        """查询向量与许可候选的余弦相似度；省略候选时保留原有全库路径。"""
+        if self.embeddings is None or memory_ids == []:
+            if recall_metrics is not None:
+                recall_metrics["vector_status"] = "not_available" if self.embeddings is None else "empty_scope"
             return {}
         try:
             result = self.embeddings.embed([query])[0]
+            if recall_metrics is not None:
+                fallback = getattr(result, "fallback", False) or (
+                    getattr(self.embeddings, "remote", None) is not None and not getattr(result, "remote", False)
+                )
+                recall_metrics["vector_status"] = "fallback" if fallback else "ok" if result.vector else "empty"
+            if propagate_error and (getattr(result, "fallback", False) or (
+                getattr(self.embeddings, "remote", None) is not None and not getattr(result, "remote", False)
+            )):
+                raise RuntimeError("查询向量已降级")
             if not result.vector:
+                if propagate_error:
+                    raise RuntimeError("查询向量不可用")
                 return {}
             query_vec = result.vector
-            rows = self.db.query(
-                "SELECT v.memory_id, v.vector FROM memory_vectors v JOIN memories m ON m.id = v.memory_id "
+            sql = (
+                "SELECT v.memory_id, v.vector FROM memory_vectors v "
+                "JOIN memories m ON m.id = v.memory_id "
                 "WHERE v.model = ? AND v.dim = ? AND m.lifecycle NOT IN ('ARCHIVED', 'DELETED') "
-                "AND m.privacy_level <> 'D3'",
-                (result.model, len(query_vec)),
+                "AND m.privacy_level <> 'D3'"
             )
+            args = [result.model, len(query_vec)]
+            if memory_ids is not None:
+                sql += " AND v.memory_id IN (SELECT value FROM json_each(?))"
+                args.append(json_dumps(memory_ids))
+            rows = self.db.query(sql, args)
             sims: dict[str, float] = {}
             for row in rows:
                 try:
@@ -178,10 +204,19 @@ class MemoryManager:
                     continue
             return sims
         except Exception:
+            if recall_metrics is not None:
+                recall_metrics["vector_status"] = "error"
+            if propagate_error:
+                raise
             return {}
 
     # ---------- 写入 ----------
     def write(self, candidate: MemoryCandidate) -> Memory:
+        scene_domain = candidate.scene_domain
+        if scene_domain is None:
+            scene_domain = scene_for(candidate.content)[0] if self.settings.memory_scene_isolation_enabled else "daily"
+        if scene_domain not in DOMAINS:
+            raise ValueError("未知的记忆场景")
         source_type, confidence, source_tags, notes = self.validator.validate(
             candidate.source_type, candidate.confidence, candidate.source_ref,
             verified=False,
@@ -236,6 +271,8 @@ class MemoryManager:
             self.find_conflicts(candidate.content, scope=scope)
             if candidate.mem_type in conflict_memory_types
             and is_conflict_assertion_candidate(candidate.content)
+            and not (scope and self.settings.memory_fusion_enabled
+                     and any(tag.startswith("scope:qq_member:") for tag in candidate.tags))
             else []
         )
         # 冲突检测与事实记忆分离原则：
@@ -264,9 +301,9 @@ class MemoryManager:
                  quality, usage_score, retention_strength, stability_multiplier,
                  retention_score, retrieval_score, lifecycle, reinforcement,
                  protection_level, privacy_level, tags, content_hash, evidence, version,
-                 created_at, updated_at, last_accessed_at, access_count)
+                 created_at, updated_at, last_accessed_at, access_count, scene_domain)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                        ?, ?, ?, ?, ?, ?, 1, ?, ?, NULL, 0)
+                        ?, ?, ?, ?, ?, ?, 1, ?, ?, NULL, 0, ?)
                 ON CONFLICT DO NOTHING
                 """,
                 (
@@ -279,7 +316,7 @@ class MemoryManager:
                     protection, candidate.privacy_level, json_dumps(tags),
                     digest,
                     json_dumps(candidate.evidence or []),
-                    stamp, stamp,
+                    stamp, stamp, scene_domain,
                 ),
             )
             if cursor.rowcount == 0:
@@ -352,7 +389,6 @@ class MemoryManager:
                 self.register_conflict(memory_id, possible.id, "纠正对象待用户确认")
             return
         reason = f"用户在同一会话纠正，替代记忆 {memory_id}"
-        self._bump_version(previous.id, reason)
         self.archive(previous.id, reason)
         self.db.execute(
             "UPDATE memories SET tags = ? WHERE id = ?",
@@ -360,7 +396,9 @@ class MemoryManager:
         )
         self.db.execute(
             "UPDATE memories SET mem_type = 'user', tags = ?, confidence = ? WHERE id = ?",
-            (json_dumps(["conversation", "context:correction"]), SOURCE_TRUST[SourceType.USER_PROVIDED.value], memory_id),
+            (json_dumps(["conversation", "context:correction", *(
+                tag for tag in candidate.tags if tag.startswith("context:owner_turn:")
+            )]), SOURCE_TRUST[SourceType.USER_PROVIDED.value], memory_id),
         )
         self.link(memory_id, previous.id, "corrects")
         self.db.execute(
@@ -457,7 +495,13 @@ class MemoryManager:
         mem_types: list[str] | None = None,
         include_archived: bool = False,
         scope: str | None = None,
-        *, include_d3_dream: bool = False,
+        *,
+        allowed_memory_ids: list[str] | None = None,
+        vector_scores: dict[str, float] | None = None,
+        record_access: bool = True,
+        rerank: bool = True,
+        observation: dict | None = None,
+        include_d3_dream: bool = False,
     ) -> list[RetrievedMemory]:
         import math
 
@@ -473,12 +517,27 @@ class MemoryManager:
         scope_clause, scope_params = self._scope_filter(scope)
         if not include_d3_dream:
             scope_clause += " AND memories.privacy_level <> 'D3'"
+        if allowed_memory_ids is not None:
+            scope_clause += " AND memories.id IN (SELECT value FROM json_each(?))"
+            scope_params = [*scope_params, json_dumps(allowed_memory_ids)]
         rows = self.db.query(
             "SELECT * FROM memories WHERE lifecycle != 'DELETED' " + scope_clause,
             scope_params,
         )
-        # 语义相似度（向量检索）：一次查询嵌入，全库余弦扫描
-        vector_sims = self._vector_similarities(query)
+        if observation is not None:
+            # Legacy scope filters rows, without a per-consent or dream candidate gate.
+            observation["authorization"].update(
+                gate="legacy_scope_only", candidate_count=len(rows), dream_excluded=0,
+                dream_candidates=sum(row["source_type"] == SourceType.DREAM.value for row in rows),
+            )
+        vector_sims = vector_scores
+        if vector_sims is None:
+            vector_options = {}
+            if self.settings.memory_fusion_enabled or allowed_memory_ids is not None:
+                vector_options["memory_ids"] = [row["id"] for row in rows]
+            if observation is not None:
+                vector_options["recall_metrics"] = observation["recall"]
+            vector_sims = self._vector_similarities(query, **vector_options)
         # 第一遍：分词并统计文档频率（IDF 稀有权重词主导匹配分）
         entries: list[tuple[Memory, set[str]]] = []
         doc_freq: dict[str, int] = {}
@@ -495,24 +554,40 @@ class MemoryManager:
             for token in tokens:
                 doc_freq[token] = doc_freq.get(token, 0) + 1
         total_docs = max(1, len(entries))
+        avg_len = sum(len(toks) for _, toks in entries) / total_docs
 
         def idf(token: str) -> float:
-            return math.log((total_docs + 1) / (doc_freq.get(token, 0) + 1)) + 1.0
+            base = math.log((total_docs + 1) / (doc_freq.get(token, 0) + 1)) + 1.0
+            if len(token) == 1 and "\u4e00" <= token <= "\u9fff":
+                return base * 0.25
+            return base
+
+        is_reading_query = any(w in query for w in ("红楼梦", "读物", "共读", "原文", "回末")) or bool(
+            re.search(r"第[一二三四五六七八九十百千0-9]+回", query)
+        )
+        now_dt = datetime.now(timezone.utc)
 
         results: list[RetrievedMemory] = []
         for memory, memory_tokens in entries:
+            overlap = query_tokens & memory_tokens if query_tokens else set()
             if query_tokens:
                 # IDF 加权覆盖率：匹配到稀有词（养过/小白/猫）比匹配到
                 # 常见词（记得/怎么）更有区分度；分母取记忆侧与查询侧
                 # 权重和的较小值，避免长查询稀释稀有词命中的贡献。
-                overlap_weight = sum(idf(t) for t in query_tokens & memory_tokens)
+                overlap_weight = sum(idf(t) for t in overlap)
                 memory_weight = sum(idf(t) for t in memory_tokens) or 1.0
                 query_weight = sum(idf(t) for t in query_tokens) or 1.0
-                relevance = overlap_weight / min(memory_weight, query_weight)
+                len_ratio = len(memory_tokens) / max(1.0, avg_len)
+                len_penalty = 1.0 / (1.0 + 0.35 * max(0.0, math.log1p(max(0.0, len_ratio - 1.0))))
+                relevance = (overlap_weight / min(memory_weight, query_weight)) * len_penalty
+                if len(memory.content) > 2000 and not any(len(t) >= 2 for t in overlap):
+                    relevance = min(relevance, 0.10)
             else:
                 # 查询无有效词（或全被泛化词过滤）：给极低默认分，
                 # 不应凭近因/情绪加成冒充「相关记忆」。
                 relevance = 0.05
+            if "reading:hongloumeng" in (memory.tags or []) and not is_reading_query:
+                relevance *= 0.4
             semantic_sim = vector_sims.get(memory.id)
             if semantic_sim is not None:
                 # 向量与词面混合：语义通道桥接「宠物↔猫」这类零词面重叠，
@@ -523,6 +598,17 @@ class MemoryManager:
             adjustment = 1.0
             if self.emotion_bridge:
                 adjustment = self.emotion_bridge.adjust_retrieval(1.0, memory.emotion)
+            if memory.mem_type == "episodic" and relevance >= 0.12 and memory.created_at:
+                try:
+                    created_dt = datetime.fromisoformat(memory.created_at.replace("Z", "+00:00"))
+                    if created_dt.tzinfo is None:
+                        created_dt = created_dt.replace(tzinfo=timezone.utc)
+                    age_hours = max(0.0, (now_dt - created_dt).total_seconds() / 3600.0)
+                    if age_hours <= 24.0:
+                        recency_boost = 1.25 if age_hours <= 1.0 else 1.0 + 0.25 * (24.0 - age_hours) / 23.0
+                        adjustment *= recency_boost
+                except (ValueError, TypeError):
+                    pass
             score, components = self.scorer.score(memory, relevance, adjustment)
             reasons = [f"来源={memory.source_type}", f"置信度={memory.confidence:.2f}"]
             if semantic_sim is not None and semantic_sim >= 0.45:
@@ -555,12 +641,13 @@ class MemoryManager:
         # 兜底：非法 limit（负数/零/非整数）一律回落到默认值，避免切片丢尾
         if not isinstance(limit, int) or limit <= 0:
             limit = 5
-        if not include_d3_dream and self.reranker is not None:
+        if rerank and not include_d3_dream and self.reranker is not None:
             # 重排序只作用于有界候选集，不修改原文、来源或证据相关度。
             pool = results[:max(limit, min(3 * limit, 50))]
             results = self._rerank(query, pool) + results[len(pool):]
         top = results[:limit]
-        self._mark_accessed([item.memory.id for item in top])
+        if record_access:
+            self._mark_accessed([item.memory.id for item in top])
         return top
 
     def _rerank(self, query: str, items: list[RetrievedMemory]) -> list[RetrievedMemory]:
@@ -701,17 +788,23 @@ class MemoryManager:
         verified=True：确认为事实矛盾 → 相关记忆置信度下调（*0.8）。
         verified=False：判定为误报/已解除 → 记录解除，不改动记忆本体。
         """
-        row = self.db.query_one(
-            "SELECT * FROM memory_conflicts WHERE id = ? AND subject_id = ?",
-            (conflict_id, self.subject_id),
-        )
-        if not row:
-            raise KeyError(f"冲突记录不存在：{conflict_id}")
         affected: list[str] = []
-        with self.db.transaction():
-            self.db.execute(
+        with self.db.transaction(immediate=True):
+            row = self.db.query_one(
+                "SELECT * FROM memory_conflicts WHERE id = ? AND subject_id = ?",
+                (conflict_id, self.subject_id),
+            )
+            if not row:
+                raise KeyError(f"冲突记录不存在：{conflict_id}")
+            if row["status"] != "PENDING":
+                return {
+                    "conflict_id": conflict_id,
+                    "status": row["status"],
+                    "affected_memories": [],
+                }
+            cur = self.db.execute(
                 "UPDATE memory_conflicts SET status = ?, resolved_at = ?, "
-                "resolution = ?, resolved_by = ? WHERE id = ?",
+                "resolution = ?, resolved_by = ? WHERE id = ? AND status = 'PENDING'",
                 (
                     "CONFIRMED" if verified else "RESOLVED",
                     now_iso(),
@@ -720,7 +813,7 @@ class MemoryManager:
                     conflict_id,
                 ),
             )
-            if verified:
+            if cur.rowcount == 1 and verified:
                 # 确认为事实矛盾 → 同步下调相关记忆置信度（记忆状态更新）
                 for mid in (row["source_memory_id"], row["target_memory_id"]):
                     self._bump_version(mid, f"冲突 {conflict_id} 确认，下调置信度")
@@ -908,10 +1001,11 @@ class MemoryManager:
         return {"transitions": transitions, "auto_deleted": auto_deleted}
 
     def archive(self, memory_id: str, reason: str = "手动归档") -> bool:
-        memory = self.get(memory_id)
-        if memory.lifecycle == Lifecycle.ARCHIVED.value:
-            return False
-        with self.db.transaction():
+        with self.db.transaction(immediate=True):
+            memory = self.get(memory_id)
+            if memory.lifecycle == Lifecycle.ARCHIVED.value:
+                return False
+            self._bump_version(memory_id, reason)
             self.db.execute(
                 "UPDATE memories SET lifecycle = 'ARCHIVED', updated_at = ? WHERE id = ?",
                 (now_iso(), memory_id),
@@ -925,6 +1019,31 @@ class MemoryManager:
             )
             record_lifecycle_event(self.db, memory_id, memory.lifecycle, "ARCHIVED", reason)
         return True
+
+    def restore_archive(self, memory_id: str, reason: str = "手动恢复") -> bool:
+        with self.db.transaction(immediate=True):
+            memory = self.get(memory_id, include_deleted=True)
+            if (memory.lifecycle != Lifecycle.ARCHIVED.value or memory.is_group_learning
+                    or "context:retracted" in memory.tags):
+                return False
+            self._bump_version(memory_id, reason)
+            self.db.execute(
+                "UPDATE memories SET lifecycle = 'ACTIVE', updated_at = ? WHERE id = ?",
+                (now_iso(), memory_id),
+            )
+            # Kept vectors become eligible through the lifecycle join.
+            record_lifecycle_event(self.db, memory_id, memory.lifecycle, "ACTIVE", reason)
+            return True
+
+    def write_derived_summary(self, memory_id: str, expected_version: int, summary: str) -> None:
+        with self.db.transaction(immediate=True):
+            cursor = self.db.execute(
+                "UPDATE memories SET summary = ?, updated_at = ? "
+                "WHERE id = ? AND lifecycle = 'ACTIVE' AND version = ?",
+                (summary, now_iso(), memory_id, expected_version),
+            )
+            if cursor.rowcount != 1:
+                raise StaleMemoryWriteError("stale_version_or_lifecycle")
 
     def delete(
         self, memory_id: str, *, reason: str, authorized_by: str, force: bool = False

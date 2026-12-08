@@ -56,6 +56,7 @@ class ModelHealth:
                 and now - self.opened_at >= BREAKER_COOLDOWN_SECONDS
                 and not self._half_open_probe
             ):
+                self._previous_opened_at = self.opened_at
                 self.opened_at = now
                 self._half_open_probe = True
                 return True
@@ -64,6 +65,8 @@ class ModelHealth:
     def cancel_probe(self) -> None:
         """A failed local admission did not test the upstream provider."""
         with self._lock:
+            if self._half_open_probe and hasattr(self, "_previous_opened_at"):
+                self.opened_at = self._previous_opened_at
             self._half_open_probe = False
 
     def record_success(self) -> None:
@@ -208,7 +211,13 @@ class ModelManager:
     ) -> ModelResponse:
         context = self._usage_context(context)
         self._audit_difficulty(messages, context)
-        adapter = self.router.primary(allow_mock=self._mock_allowed)
+        proactive_voice = context.get("purpose") == "proactive_voice"
+        try:
+            adapter = self.router.primary(allow_mock=self._mock_allowed and not proactive_voice)
+        except ModelCallError as exc:
+            if proactive_voice:
+                raise ModelCallError("主动措辞的真实模型不可用") from exc
+            raise
         try:
             response = adapter.generate(messages, context)
             if isinstance(adapter, MockModelAdapter):
@@ -220,7 +229,7 @@ class ModelManager:
             self.router.health[adapter.provider].cancel_probe()
             if context.get("usage_trigger") != "user":
                 raise ModelCallError(f"模型用量账本不可用，后台任务已暂停：{exc}") from exc
-            if not self._mock_allowed:
+            if not self._mock_allowed or proactive_voice:
                 raise ModelCallError(str(exc)) from exc
             mock = self.router.mock()
             if mock is None:
@@ -232,7 +241,7 @@ class ModelManager:
             return fallback
         except Exception as exc:
             self.router.mark_failure(adapter.provider, str(exc))
-            if self._mock_allowed:
+            if self._mock_allowed and not proactive_voice:
                 mock = self.router.mock()
                 if mock is not None:
                     fallback = mock.generate(messages, context)
@@ -256,6 +265,9 @@ class ModelManager:
             self.router.mark_success(adapter.provider)
             response.text = self.normalizer.normalize(response.text)
             return response
+        except UsageUnavailable as exc:
+            self.router.health[adapter.provider].cancel_probe()
+            raise ModelCallError(str(exc)) from exc
         except Exception as exc:
             self.router.mark_failure(adapter.provider, str(exc))
             raise ModelCallError(str(exc)) from exc

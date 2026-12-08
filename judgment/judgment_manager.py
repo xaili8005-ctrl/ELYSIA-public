@@ -191,6 +191,13 @@ class JudgmentManager:
             f"操作={operation}", f"类型={memory.mem_type}",
             f"保护={memory.protection_level}", f"生命周期={memory.lifecycle}",
         ]
+        if memory.mem_type == "personality" and operation in {"delete", "bulk_delete"}:
+            return self._record(
+                JudgmentOpinion(
+                    new_id("jdg"), f"删除人格记忆 {memory.id}", "block", "critical",
+                    reasons + ["人格记忆不受普通自动遗忘机制删除"], True, True,
+                )
+            )
         if memory.protected or memory.reinforcement >= 4:
             if operation in {"delete", "bulk_delete"}:
                 reasons.append("受保护/L4 记忆删除需要主体明确授权并保留审计")
@@ -200,13 +207,6 @@ class JudgmentManager:
                         "requires_subject_authorization", "high", reasons, True, True,
                     )
                 )
-        if memory.mem_type == "personality" and operation == "delete":
-            return self._record(
-                JudgmentOpinion(
-                    new_id("jdg"), f"删除人格记忆 {memory.id}", "block", "critical",
-                    reasons + ["人格记忆不受普通自动遗忘机制删除"], True, True,
-                )
-            )
         return self._record(
             JudgmentOpinion(
                 new_id("jdg"), f"{operation} 记忆 {memory.id}", "proceed", "low", reasons

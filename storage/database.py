@@ -209,6 +209,7 @@ CREATE TABLE IF NOT EXISTS memories (
     content_hash TEXT,
     evidence TEXT,
     version INTEGER NOT NULL DEFAULT 1,
+    scene_domain TEXT NOT NULL DEFAULT 'daily' CHECK (scene_domain IN ('project','daily','shared')),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     last_accessed_at TEXT,
@@ -742,6 +743,11 @@ def migrate_schema(connection: sqlite3.Connection, database_path: str) -> None:
             connection.execute(
                 "ALTER TABLE memories ADD COLUMN version INTEGER NOT NULL DEFAULT 1"
             )
+        if "scene_domain" not in columns:
+            connection.execute(
+                "ALTER TABLE memories ADD COLUMN scene_domain TEXT NOT NULL DEFAULT 'daily' "
+                "CHECK (scene_domain IN ('project','daily','shared'))"
+            )
         run_columns = {
             row["name"]
             for row in connection.execute("PRAGMA table_info(update_runs)")
@@ -810,9 +816,10 @@ class Database:
         self._lock = threading.RLock()
         self._after_unlock: list[Callable[[], None]] | None = None
         self._conn = sqlite3.connect(
-            self.path, check_same_thread=False, isolation_level=None
+            self.path, check_same_thread=False, isolation_level=None, timeout=15.0
         )
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA busy_timeout=15000")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self.init_schema()
 
@@ -952,17 +959,32 @@ class Database:
                 "AND name NOT LIKE 'sqlite_%' ORDER BY rowid"
             )
         ]
+        source_tables = {
+            row["name"] for row in self._conn.execute(
+                "SELECT name FROM restore_source.sqlite_master WHERE type = 'table'"
+            )
+        }
         for table in tables:
             quoted = '"' + table.replace('"', '""') + '"'
-            columns = [
+            self._conn.execute(f"DELETE FROM main.{quoted}")
+            if table not in source_tables:
+                continue
+            main_cols = [
                 row["name"] for row in self._conn.execute(
                     f"PRAGMA main.table_info({quoted})"
                 )
             ]
+            source_col_set = {
+                row["name"] for row in self._conn.execute(
+                    f"PRAGMA restore_source.table_info({quoted})"
+                )
+            }
+            columns = [col for col in main_cols if col in source_col_set]
+            if not columns:
+                continue
             column_list = ", ".join(
                 '"' + column.replace('"', '""') + '"' for column in columns
             )
-            self._conn.execute(f"DELETE FROM main.{quoted}")
             self._conn.execute(
                 f"INSERT INTO main.{quoted} ({column_list}) "
                 f"SELECT {column_list} FROM restore_source.{quoted}"
@@ -973,10 +995,11 @@ class Database:
         ).fetchone()
         if sequence_exists:
             self._conn.execute("DELETE FROM sqlite_sequence")
-            self._conn.execute(
-                "INSERT INTO sqlite_sequence SELECT * "
-                "FROM restore_source.sqlite_sequence"
-            )
+            if "sqlite_sequence" in source_tables:
+                self._conn.execute(
+                    "INSERT INTO sqlite_sequence SELECT * "
+                    "FROM restore_source.sqlite_sequence"
+                )
         if self._conn.execute("PRAGMA foreign_key_check").fetchall():
             raise sqlite3.IntegrityError("恢复后外键校验失败")
         self._conn.execute("PRAGMA secure_delete = ON")

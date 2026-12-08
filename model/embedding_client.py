@@ -22,6 +22,7 @@ import http.client
 import json
 import math
 import struct
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -50,7 +51,8 @@ def cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
     norm_b = math.sqrt(sum(y * y for y in b))
     if norm_a <= 0 or norm_b <= 0:
         return 0.0
-    return dot / (norm_a * norm_b)
+    sim = dot / (norm_a * norm_b)
+    return sim if math.isfinite(sim) else 0.0
 
 
 def pack_vector(vector: Sequence[float]) -> bytes:
@@ -225,27 +227,33 @@ class EmbeddingManager:
                 usage_ledger=usage_ledger,
             )
         self.local = LocalHashEmbedding(dim=dim)
+        self._lock = threading.Lock()
         self._remote_healthy = self.remote is not None and self.remote.available
         self._cooldown_until = 0.0
 
     @property
     def remote_ok(self) -> bool:
         """当前是否具备真语义（远程）嵌入能力。"""
-        return self.remote is not None and self._remote_healthy
+        with self._lock:
+            return self.remote is not None and self._remote_healthy
 
     @property
     def model_name(self) -> str:
         return self.remote.model if self.remote_ok else self.local.model
 
     def _mark_unhealthy(self) -> None:
-        self._remote_healthy = False
-        self._cooldown_until = time.time() + self.COOLDOWN_SECONDS
+        with self._lock:
+            self._remote_healthy = False
+            self._cooldown_until = time.time() + self.COOLDOWN_SECONDS
 
     def _maybe_recover(self) -> None:
-        if self.remote and not self._remote_healthy and time.time() >= self._cooldown_until:
-            self._remote_healthy = self.remote.available
+        with self._lock:
+            if self.remote and not self._remote_healthy and time.time() >= self._cooldown_until:
+                self._remote_healthy = self.remote.available
 
     def embed(self, texts: list[str]) -> list[EmbeddingResult]:
+        if not texts:
+            return []
         self._maybe_recover()
         if self.remote_ok and self.remote:
             results = self.remote.embed(texts)

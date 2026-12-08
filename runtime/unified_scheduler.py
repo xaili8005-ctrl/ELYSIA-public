@@ -536,7 +536,9 @@ class UnifiedAutonomousScheduler:
 
     # ---- 重启恢复（绝不补发过期主动话语） ------------------------------
 
-    def recover_from_restart(self) -> dict[str, Any]:
+    def recover_from_restart(
+        self, *, proactive_usage: Callable[[str], TaskExecutionResult] | None = None,
+    ) -> dict[str, Any]:
         """Cleans up stale queued/running tasks after restart; never replays expired proactive speech."""
         now_dt = self.clock()
         now_str = self._iso(now_dt)
@@ -549,22 +551,33 @@ class UnifiedAutonomousScheduler:
             self._running_by_id.clear()
             self._running_counts.clear()
 
-            # 1) 遗留 RUNNING 任务保守标为 INTERRUPTED，预留按 0 实际消耗结算（不自动重跑外部动作）
+            # 1) 遗留 RUNNING 任务标为 INTERRUPTED，不重放外部动作。
             running_rows = self.db.query(
-                "SELECT task_id FROM autonomous_tasks WHERE scheduler_id = ? AND status = 'RUNNING'",
+                "SELECT task_id,kind,budget_tokens FROM autonomous_tasks WHERE scheduler_id = ? AND status = 'RUNNING'",
                 (self.scheduler_id,),
             )
             for row in running_rows:
                 tid = str(row["task_id"])
+                usage = TaskExecutionResult()
+                if proactive_usage and row["kind"] == "proactive_chat" and row["budget_tokens"] > 0:
+                    usage = proactive_usage(tid)
                 self.db.execute(
                     """
                     UPDATE autonomous_tasks
-                    SET status = 'INTERRUPTED', finished_at = ?, error_code = 'process_restarted'
+                    SET status = 'INTERRUPTED', finished_at = ?, error_code = 'process_restarted',
+                        consumed_tokens=?, consumed_cost_cny=?, usage_known=?
                     WHERE task_id = ?
                     """,
-                    (now_str, tid),
+                    (now_str, usage.consumed_tokens, usage.consumed_cost_cny, int(usage.usage_known), tid),
                 )
-                self._release_reservation_tx(tid, now_str)
+                if usage.model_called or not usage.usage_known:
+                    self._settle_reservation_tx(
+                        tid, actual_calls=int(usage.model_called), actual_tokens=usage.consumed_tokens,
+                        actual_cost_cny=usage.consumed_cost_cny, usage_known=usage.usage_known,
+                        now_str=now_str, kind=str(row["kind"]), day_key=self._day_key(now_dt),
+                    )
+                else:
+                    self._release_reservation_tx(tid, now_str)
                 interrupted_count += 1
 
             # 2) 排队中的主动发言或已过截止时间的任务一律标 EXPIRED，绝不在恢复后补发过期主动话语！
@@ -629,7 +642,8 @@ class UnifiedAutonomousScheduler:
             """
             SELECT
                 COALESCE(SUM(CASE WHEN state = 'RESERVED' THEN reserved_calls
-                                  WHEN state = 'SETTLED' THEN actual_calls ELSE 0 END), 0) AS used_calls,
+                                  WHEN state = 'SETTLED' AND kind IN ('goal_step', 'background_learning', 'proactive_chat') THEN actual_calls
+                                  ELSE 0 END), 0) AS used_calls,
                 COALESCE(SUM(CASE WHEN state = 'RESERVED' THEN reserved_tokens
                                   WHEN state = 'SETTLED' THEN actual_tokens ELSE 0 END), 0) AS used_tokens,
                 COALESCE(SUM(CASE WHEN state = 'RESERVED' THEN reserved_cost_cny
@@ -1097,6 +1111,8 @@ class UnifiedAutonomousScheduler:
         final_status = "FAILED"
         summary_text = ""
 
+        pending_outbound: str | None = None
+        need_fallback_reason = ""
         with self._lock, self.db.transaction(immediate=True):
             cur_state = self._state_row()
             stopped_during_run = (
@@ -1125,13 +1141,18 @@ class UnifiedAutonomousScheduler:
                     # R04：不可取消的在途模型请求结束后，严禁再触发后续外部发送！
                     final_status = "SUPPRESSED_AFTER_STOP" if actual_calls > 0 or exec_result.outbound_message else "CANCELLED"
                     summary_text = "suppressed_outbound_after_stop"
+                elif kind == "proactive_chat" and exec_result.outbound_message and _in_quiet_window(
+                    finish_dt, self.policy.quiet_window,
+                ):
+                    final_status = "CANCELLED"
+                    summary_text = "quiet_hours_before_send"
                 else:
                     if exec_result.outbound_message:
                         if exec_result.outbound_channel not in self._immutable_send_scope:
                             final_status = "REJECTED_POLICY"
                             last_error = f"unauthorized_channel:{exec_result.outbound_channel}"
                         elif picked.outbound_sender is not None:
-                            outbound_sent = bool(picked.outbound_sender(exec_result.outbound_message))
+                            pending_outbound = exec_result.outbound_message
                             final_status = "COMPLETED"
                             summary_text = exec_result.summary or exec_result.outbound_message[:80]
                         else:
@@ -1168,7 +1189,7 @@ class UnifiedAutonomousScheduler:
                     total_tokens,
                     round(total_cost, 8),
                     1 if usage_known else 0,
-                    1 if outbound_sent else 0,
+                    0,
                     summary_text,
                     last_error[:120],
                     finish_str,
@@ -1176,13 +1197,36 @@ class UnifiedAutonomousScheduler:
                 ),
             )
 
-            # 失败保护：自主任务连续失败或发生越权/未知费用时，先关闭自主任务，保留受控被动回复
-            need_fallback_reason = ""
-            if not usage_known:
-                need_fallback_reason = f"unknown_model_usage:{picked.task_id}"
-            elif last_error.startswith("PrivilegeEscalationError:"):
-                need_fallback_reason = last_error[:100]
-            elif final_status == "FAILED" and kind in AUTONOMOUS_KINDS:
+        if pending_outbound is not None and picked.outbound_sender is not None:
+            try:
+                outbound_sent = bool(picked.outbound_sender(pending_outbound))
+            except Exception as exc:
+                last_error = f"outbound_send_failed:{type(exc).__name__}"
+                final_status = "FAILED"
+                summary_text = last_error
+                with self._lock, self.db.transaction(immediate=True):
+                    self.db.execute(
+                        "UPDATE autonomous_tasks SET status = ?, outbound_sent = 0, result_summary = ?, error_code = ? "
+                        "WHERE task_id = ?",
+                        (final_status, summary_text, last_error[:120], picked.task_id),
+                    )
+            else:
+                if outbound_sent:
+                    with self._lock, self.db.transaction(immediate=True):
+                        self.db.execute(
+                            "UPDATE autonomous_tasks SET outbound_sent = 1 WHERE task_id = ?",
+                            (picked.task_id,),
+                        )
+
+        # 失败保护：自主任务连续失败或发生越权/未知费用时，先关闭自主任务，保留受控被动回复
+        need_fallback_reason = ""
+        if not usage_known:
+            need_fallback_reason = f"unknown_model_usage:{picked.task_id}"
+        elif last_error.startswith("PrivilegeEscalationError:"):
+            need_fallback_reason = last_error[:100]
+        elif final_status == "FAILED" and kind in AUTONOMOUS_KINDS:
+            with self._lock, self.db.transaction(immediate=True):
+                cur_state = self._state_row()
                 new_fails = int(cur_state["consecutive_autonomous_failures"]) + 1
                 self.db.execute(
                     "UPDATE autonomous_scheduler_state SET consecutive_autonomous_failures = ?, updated_at = ? "

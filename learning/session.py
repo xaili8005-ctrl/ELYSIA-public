@@ -407,8 +407,7 @@ class LearningSessionManager:
                         """
                         UPDATE learning_sessions
                         SET knowledge = ?, memory_id = ?, method = ?, source_type = 'HYPOTHESIS',
-                            stage = 'LEARNED', total_attempts = total_attempts + 1,
-                            updated_at = ?
+                            stage = 'LEARNED', updated_at = ?
                         WHERE session_id = ?
                         """,
                         (knowledge, memory_id, method, stamp, session["session_id"]),

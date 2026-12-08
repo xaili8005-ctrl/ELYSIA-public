@@ -60,46 +60,47 @@ class SyncManager:
         *, base_version: int | None = None,
     ) -> dict[str, Any]:
         content_hash = sync_hash(content)
-        latest = self._latest(state_id)
-        if latest is None:
+        with self.db.transaction(immediate=True):
+            latest = self._latest(state_id)
+            if latest is None:
+                sync_id = self._insert(
+                    state_id, device_id, version, content, content_hash, "CONFIRMED"
+                )
+                return {"status": "accepted", "sync_id": sync_id, "version": version}
+            if latest["content_hash"] == content_hash:
+                return {"status": "noop", "version": latest["version"]}
+
+            conflict = False
+            if base_version is not None and base_version != latest["version"]:
+                conflict = True
+            elif version <= latest["version"]:
+                conflict = True
+            if conflict:
+                group = latest.get("conflict_group") or new_id("conflict")
+                self.db.execute(
+                    "UPDATE sync_records SET conflict_group = ? WHERE sync_id = ?",
+                    (group, latest["sync_id"]),
+                )
+                sync_id = self._insert(
+                    state_id, device_id, version, content, content_hash,
+                    "CONFLICT", group,
+                )
+                self.subject.update(important_writes_paused=True)
+                return {
+                    "status": "conflict",
+                    "conflict_group": group,
+                    "sync_id": sync_id,
+                    "existing": {
+                        "sync_id": latest["sync_id"],
+                        "version": latest["version"],
+                        "device_id": latest["device_id"],
+                    },
+                    "note": "已暂停重要写入，保留冲突双方状态，等待复核。",
+                }
             sync_id = self._insert(
                 state_id, device_id, version, content, content_hash, "CONFIRMED"
             )
             return {"status": "accepted", "sync_id": sync_id, "version": version}
-        if latest["content_hash"] == content_hash:
-            return {"status": "noop", "version": latest["version"]}
-
-        conflict = False
-        if base_version is not None and base_version != latest["version"]:
-            conflict = True
-        elif version <= latest["version"]:
-            conflict = True
-        if conflict:
-            group = latest.get("conflict_group") or new_id("conflict")
-            self.db.execute(
-                "UPDATE sync_records SET conflict_group = ? WHERE sync_id = ?",
-                (group, latest["sync_id"]),
-            )
-            sync_id = self._insert(
-                state_id, device_id, version, content, content_hash,
-                "CONFLICT", group,
-            )
-            self.subject.update(important_writes_paused=True)
-            return {
-                "status": "conflict",
-                "conflict_group": group,
-                "sync_id": sync_id,
-                "existing": {
-                    "sync_id": latest["sync_id"],
-                    "version": latest["version"],
-                    "device_id": latest["device_id"],
-                },
-                "note": "已暂停重要写入，保留冲突双方状态，等待复核。",
-            }
-        sync_id = self._insert(
-            state_id, device_id, version, content, content_hash, "CONFIRMED"
-        )
-        return {"status": "accepted", "sync_id": sync_id, "version": version}
 
     def _insert(
         self, state_id: str, device_id: str, version: int, content: str,
@@ -153,6 +154,15 @@ class SyncManager:
                     "UPDATE sync_records SET sync_status = ? WHERE sync_id = ?",
                     (status, row["sync_id"]),
                 )
+            self._insert(
+                chosen["state_id"],
+                chosen["device_id"],
+                new_version,
+                chosen["content"],
+                chosen["content_hash"],
+                "CONFIRMED",
+                None,
+            )
             remaining = self.db.query_one(
                 "SELECT 1 FROM sync_records WHERE sync_status = 'CONFLICT' LIMIT 1"
             )
@@ -226,9 +236,13 @@ class RecoveryManager:
                 safe_mode=True,
             )
             return {"recovered": False, "verification": verification}
+        has_conflict = self.db.query_one(
+            "SELECT 1 FROM sync_records WHERE sync_status = 'CONFLICT' LIMIT 1"
+        )
         self.subject.update(
             runtime_state=RuntimeState.RUNNING.value,
-            important_writes_paused=False,
+            important_writes_paused=bool(has_conflict),
+            safe_mode=False,
         )
         return {
             "recovered": True,

@@ -437,6 +437,8 @@ class MemoryAccessGateway:
             )
 
         granted = subject_decision.granted_level or evaluation.max_level
+        if granted not in LEVEL_RANK:
+            return self._deny(request, "主体批准等级无效，默认拒绝", "high")
         if choice == "summary":
             granted = "A1"
         elif choice == "partial":
