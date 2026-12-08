@@ -32,6 +32,18 @@ class InferEventTests(unittest.TestCase):
         _, intensity = EmotionManager.infer_event("我愤怒到了极点，实在失望")
         self.assertGreaterEqual(intensity, 0.9)
 
+    def test_everyday_colloquial_and_tone_cues(self) -> None:
+        self.assertEqual(EmotionManager.infer_event("哈哈哈太好了")[0], "praise")
+        self.assertEqual(EmotionManager.infer_event("今天好委屈，有点想哭")[0], "sadness")
+        self.assertEqual(EmotionManager.infer_event("终于搞定了")[0], "success")
+        self.assertEqual(EmotionManager.infer_event("早安，想你啦")[0], "intimacy")
+        self.assertEqual(EmotionManager.infer_event("总算松了口气，好舒服")[0], "rest")
+        self.assertEqual(EmotionManager.infer_event("哇，居然还能这样")[0], "novelty")
+        self.assertEqual(EmotionManager.infer_event("昨晚熬夜了，好疲惫")[0], "fatigue")
+        _, base_intensity = EmotionManager.infer_event("太好了")
+        _, boosted_intensity = EmotionManager.infer_event("太好了！！")
+        self.assertGreater(boosted_intensity, base_intensity)
+
 
 class EmotionApplyTests(unittest.TestCase):
     def setUp(self) -> None:

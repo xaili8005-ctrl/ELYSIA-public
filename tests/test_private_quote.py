@@ -2,14 +2,15 @@ import json
 import tempfile
 import time
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+from language.chat_recall import GROUP_HISTORY_UNAVAILABLE, ChatHistoryQuery, is_group_history_question
 from language.quoted_message import QUOTE_LIMIT, QUOTE_MISSING, QUOTE_UNVERIFIED, UNSUPPORTED
 from language.turn_trace import TRACE_RETENTION_SECONDS
 from model.model_adapter import ModelResponse
-from scripts.qq_bridge import Bridge
+from scripts.qq_bridge import Bridge, OUTBOUND_QUOTE_TTL
 from server.http_api import ElysiaHTTPServer
 from tests.helpers import SystemHarness
 
@@ -28,10 +29,13 @@ class PrivateQuoteTests(unittest.TestCase):
         self.posted = []
         self.lookups = []
         self.history = []
+        self.history_error = None
+        self.sent_id = None
         self.target = self.quote(100)
         self.get_error = None
         self.bridge = Bridge(dict(self_id=100, peer_id=200, event_token="fixture", qq_token="fixture",
                                   qq_url="http://qq", elysia_url="http://backend",
+                                  private_split_enabled=False,
                                   database=str(Path(temp.name) / "events.db")), self.transport)
         self.addCleanup(self.bridge.db.close)
         self.serial = 123
@@ -55,6 +59,8 @@ class PrivateQuoteTests(unittest.TestCase):
             }
         if url.endswith("/get_friend_msg_history"):
             self.assertEqual(payload["user_id"], 200)
+            if self.history_error:
+                raise self.history_error
             return {"status": "ok", "retcode": 0, "data": {"messages": self.history}}
         if url.endswith("/chat"):
             self.posted.append(payload)
@@ -65,7 +71,11 @@ class PrivateQuoteTests(unittest.TestCase):
             return response
         if url.endswith("/send_private_msg"):
             self.sent.append(payload["message"][0]["data"]["text"])
-            return {"status": "ok", "retcode": 0}
+            return {"status": "ok", "retcode": 0, "data": {"message_id": self.sent_id}}
+        if url.endswith("/internal/qq-private/unsupported"):
+            code, body = self.api.handle_private_unsupported(payload)
+            self.assertEqual(code, 200)
+            return body
         if url.endswith("/internal/qq-private/trace"):
             code, body = self.api.handle_private_bridge_trace(payload)
             self.assertEqual(code, 200)
@@ -133,6 +143,52 @@ class PrivateQuoteTests(unittest.TestCase):
         self.assertIn({"role": "user", "content": "这里，请接着讲这句"}, history)
         self.assertIn({"role": "assistant", "content": QUOTE_MISSING}, history)
 
+    def test_outbound_private_send_establishes_scope_without_history_and_expires(self):
+        self.sent_id = 30
+        self.bridge.send_private("fixture")
+        self.target = self.quote(100, target_id=None)
+        self.history_error = TimeoutError()
+        self.assertEqual(self.bridge.lookup_quote("30")["sender"], "assistant")
+        self.target["message_type"] = "group"
+        self.assertEqual(self.bridge.lookup_quote("30"), {"status": "unverified"})
+        self.target["message_type"] = "private"
+        self.target["receiver_id"] = 300
+        self.assertEqual(self.bridge.lookup_quote("30"), {"status": "unverified"})
+        self.target["receiver_id"] = 200
+        self.assertEqual(self.bridge.lookup_quote("30")["sender"], "assistant")
+        self.target["target_id"] = 300
+        self.assertEqual(self.bridge.lookup_quote("30"), {"status": "unverified"})
+        self.target["target_id"] = None
+        del self.target["receiver_id"]
+        self.bridge.private_sends["30"] -= OUTBOUND_QUOTE_TTL + 1
+        with self.assertLogs(level="INFO") as logs:
+            self.assertEqual(self.bridge.lookup_quote("30"), {"status": "unverified"})
+            self.history_error = None
+            self.assertEqual(self.bridge.lookup_quote("30"), {"status": "unverified"})
+        self.assertIn("private_history_unavailable", "\n".join(logs.output))
+        self.assertIn("private_history_id_missing", "\n".join(logs.output))
+        self.history = [{"message_id": 30}]
+        self.assertEqual(self.bridge.lookup_quote("30")["sender"], "assistant")
+
+    def test_group_history_from_private_uses_fixed_reply_without_search(self):
+        self.assertFalse(is_group_history_question("你记得我也在那个群里吗？"))
+        self.assertFalse(is_group_history_question("我们昨晚聊过吗"))
+        with patch.object(self.system.model, "generate") as model, patch.object(
+            self.system.memory, "search"
+        ) as search, patch.object(ChatHistoryQuery, "query") as query:
+            for question in ("昨天群里发生了什么", "能查昨天的群消息吗", "我们昨晚在群里聊过吗",
+                             "帮我查一下群里的聊天记录", "群里说了什么"):
+                self.send(self.segment("text", text=question))
+                self.assertEqual(self.sent[-1], GROUP_HISTORY_UNAVAILABLE)
+                trace = json.loads(self.rows()[-1]["metadata"])["turn_trace"]
+                self.assertFalse(trace["chat_query_attempted"] or trace["model_called"])
+            self.target = self.quote(200, message=[self.segment("text", text="昨天群里发生了什么")])
+            self.send(self.segment("reply", id=30), self.segment("text", text="这里"))
+            self.assertEqual(self.sent[-1], GROUP_HISTORY_UNAVAILABLE)
+            model.assert_not_called()
+            search.assert_not_called()
+            query.assert_not_called()
+
     def test_unsupported_notice_is_local_rate_limited_and_keeps_mixed_text(self):
         with self.assertLogs(level="INFO") as logs, patch.object(self.system.model, "generate") as model:
             self.send(self.segment("record", file="SECRET_VOICE"))
@@ -146,6 +202,12 @@ class PrivateQuoteTests(unittest.TestCase):
         self.assertTrue(any("record" in line and "reason=" in line for line in logs.output))
         self.assertTrue(any("file" in line and "reason=" in line for line in logs.output))
         self.assertNotIn("SECRET", "".join(logs.output))
+        markers = [row for row in self.rows() if row["role"] == "private_event"]
+        self.assertEqual([json.loads(row["metadata"]) for row in markers], [
+            {"session_id": self.session, "unsupported_types": ["record"]},
+            {"session_id": self.session, "unsupported_types": ["file"]},
+        ])
+        self.assertTrue(all(not row["content"] for row in markers))
         self.bridge.db.execute("UPDATE events SET created=?", (time.time() - 61,))
         self.bridge.db.commit()
         self.send(self.segment("file", file="file-2"))
@@ -154,6 +216,35 @@ class PrivateQuoteTests(unittest.TestCase):
             self.send(self.segment("text", text="这段文字照常处理"), self.segment("face", id=1))
         self.assertEqual(self.posted[-1]["message"], "这段文字照常处理")
         self.assertEqual(self.sent[-1], "正常收到。")
+        self.assertEqual(sum(row["role"] == "private_event" for row in self.rows()), 3)
+
+    def test_unsupported_marker_is_visible_only_as_same_session_context(self):
+        payload = {"conversation_id": self.session, "event_id": "qq:" + "a" * 64,
+                   "types": ["record"], "received_at": time.time()}
+        for _ in range(2):
+            self.assertEqual(self.api.handle_private_unsupported(payload)[0], 200)
+        self.assertEqual(self.api.handle_private_unsupported({**payload, "types": ["secret"]})[0], 400)
+        self.assertEqual(self.api.handle_private_unsupported({**payload, "conversation_id": "qq:group:1"})[0], 400)
+        marker, = self.rows()
+        self.assertEqual(datetime.fromisoformat(self.harness.db.query_one(
+            "SELECT created_at FROM conversation_records")["created_at"]).timestamp(),
+            round(payload["received_at"], 6))
+        self.assertEqual(self.system.conversation.display_history(self.session, 10), [])
+        end = datetime.fromtimestamp(payload["received_at"]).astimezone() + timedelta(seconds=1)
+        result = ChatHistoryQuery(self.harness.db).query(self.session, end - timedelta(minutes=1), end)
+        self.assertEqual((result["user_count"], result["assistant_count"]), (0, 0))
+        with patch.object(self.system.model, "generate", return_value=ModelResponse(
+            "我暂时看不了语音。", "test", "test", 0,
+        )) as model:
+            self.send(self.segment("text", text="你看不到吗"))
+            messages = model.call_args.args[0]
+            self.assertIn("用户发来一条语音，未能读取。", messages[0]["content"])
+            self.assertEqual(messages[-1], {"role": "user", "content": "你看不到吗"})
+            trace = json.loads(self.rows()[-1]["metadata"])["turn_trace"]
+            self.assertIn(marker["conversation_id"], trace["history_ids"])
+            self.api.handle_chat("你看不到吗", "qq:private:201")
+            self.assertNotIn("用户发来一条语音", model.call_args.args[0][0]["content"])
+        self.assertFalse(self.harness.db.query("SELECT 1 FROM memories WHERE content LIKE '%未能读取%'"))
 
     def test_quote_only_failure_is_saved_and_bridge_trace_is_not_chat_history(self):
         self.target = False
@@ -247,7 +338,7 @@ class PrivateQuoteTests(unittest.TestCase):
             trace = self.send_here()
         model.assert_not_called()
         memory_search.assert_not_called()
-        self.assertIn("2026-11-28 18:00:00 至 2026-11-29 04:00:00", self.sent[-1])
+        self.assertIn("11月28日 18:00 至 11月29日 04:00", self.sent[-1])
         self.assertIn("有你发的 2 条消息", self.sent[-1])
         self.assertEqual(self.rows()[-2]["content"], "这里")
         self.assertTrue(trace["recall_from_quote"] and trace["chat_query_attempted"] and trace["chat_query_succeeded"])
@@ -324,7 +415,8 @@ class PrivateQuoteTests(unittest.TestCase):
             self.assertNotIn(draft, self.sent[-1])
             self.assertNotIn("请保留这一句", self.sent[-1])
             self.assertIn("引用的是我之前说的话", self.sent[-1])
-            self.assertIn("《红楼梦》引用正文", self.sent[-1])
+            self.assertIn("「《红楼梦》引用正文」", self.sent[-1])
+            self.assertNotIn("> ", self.sent[-1])
             self.assertIn("无法核实", self.sent[-1])
             self.assertFalse(trace["chat_query_attempted"] or trace["chat_query_succeeded"])
             self.assertIs(trace["reply_guard_rewritten"], True)

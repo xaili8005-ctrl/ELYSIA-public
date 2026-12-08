@@ -7,8 +7,12 @@ QUOTE_UNVERIFIED = "我能看到你引用了一条消息，但无法核实是哪
 QUOTE_TIME_UNKNOWN = "我能核实你引用的是自己的提问，但无法核实它的发送时间。你想查哪一段时间？"
 QUOTE_QUESTION_INCOMPLETE = "我能核实你引用的是自己的提问，但只能看到一部分。你能把完整问题再说一遍吗？"
 UNSUPPORTED = "这类消息我暂时看不了。"
+UNSUPPORTED_TYPES = {
+    "record": "语音", "file": "文件", "video": "视频", "image": "图片",
+    "unknown": "其他类型的消息",
+}
 _SEGMENT = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,23}\Z")
-_SHORT_REFERENCE = re.compile(r"(?:这里|这儿|这个|这句(?:话)?|这条(?:消息)?|这段|此处)[。！？!?\s]*\Z")
+_SHORT_REFERENCE = re.compile(r"(?:这里|这儿|这个|这句(?:话)?|这条(?:消息)?|这段|此处)[。！？!?.\s]*\Z")
 
 
 def is_short_reference(text):

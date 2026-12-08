@@ -8,7 +8,7 @@ from tests.helpers import SystemHarness
 from core.utils import json_dumps
 from language.chat_recall import (
     ChatHistoryQuery, ChatRecallConfig, time_range, guard_reply,
-    is_recall_question, is_time_recall, is_transcript_recall,
+    group_memory_question, is_recall_question, is_time_recall, is_transcript_recall,
 )
 from language.context import ConversationContextProvider
 from language.contracts import TurnContext, TurnRequest, LanguageAnalysis, LanguageClaim
@@ -56,6 +56,25 @@ class ChatRecallTests(unittest.TestCase):
                 self.assertFalse(is_time_recall(text))
                 self.assertFalse(is_transcript_recall(text))
                 self.assertFalse(is_recall_question(text))
+
+    def test_group_recall_classifies_colloquial_questions_without_accepting_transcripts(self):
+        for text in ("我刚刚在群里说吃什么？", "今天我在群里说了啥？", "群里有谁答应帮忙", "群内几点开会"):
+            with self.subTest(text=text):
+                self.assertTrue(group_memory_question(text))
+        for text in ("今天群聊的原话是什么？", "帮我查群聊天记录", "今天我在群里说了些事。", "昨天我说了啥？"):
+            with self.subTest(text=text):
+                self.assertFalse(group_memory_question(text))
+
+    def test_group_memory_evidence_allows_storage_caveat_in_both_guards(self):
+        query = "今天我在群里说了啥？"
+        turn = TurnContext(TurnRequest(query))
+        reply = "虽然我没有保存群聊天记录，但我记下你在群里提过喜欢吃开心果巴斯克。"
+        self.assertNotEqual(guard_grounding(reply, query, ()), reply)
+        self.assertNotEqual(guard_reply(reply, turn), reply)
+        self.assertEqual(guard_grounding(reply, query, (), group_memory_recall=True), reply)
+        self.assertEqual(guard_reply(reply, turn, group_memory_recall=True), reply)
+        unsupported = "我没存群聊原话，但聊天记录已丢失。"
+        self.assertNotEqual(guard_grounding(unsupported, query, (), group_memory_recall=True), unsupported)
 
     def test_grounding_preserves_non_transcript_negatives(self):
         examples = (
@@ -139,7 +158,7 @@ class ChatRecallTests(unittest.TestCase):
         answer = guard_reply('没有可查的东西', ctx)
         self.assertIn('2 条消息', answer)
         self.assertIn('1 条回复', answer)
-        self.assertIn('2026-11-29 03:59:59', answer)
+        self.assertIn('11月29日 03:59:59', answer)
         self.assertNotIn('没有记录', answer)
 
     def test_queued_assistant_reply_uses_parent_turn_boundary(self):
@@ -177,7 +196,7 @@ class ChatRecallTests(unittest.TestCase):
 
     def test_truncated_context_queries_old_records_and_model_injection(self):
         self.record('旧记录', '2026-11-28T12:00:00+00:00')
-        for _ in range(8):
+        for _ in range(16):
             self.record('今天的消息', '2026-11-29T12:00:00+00:00')
         ctx = self.context('那我昨天晚上我给你说话没')
         self.assertTrue(ctx.history_truncated)
@@ -257,8 +276,8 @@ class ChatRecallTests(unittest.TestCase):
         generate.assert_not_called()
         self.assertIn('20 条消息', result['reply'])
         self.assertIn('20 条回复', result['reply'])
-        self.assertIn('2026-11-28 18:06:00', result['reply'])
-        self.assertIn('2026-11-28 22:49:19', result['reply'])
+        self.assertIn('11月28日 18:06', result['reply'])
+        self.assertIn('11月28日 22:49:19', result['reply'])
         self.assertEqual(result['memories_written'], [])
 
 

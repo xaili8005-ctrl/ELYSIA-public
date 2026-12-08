@@ -25,6 +25,15 @@ _NEGATIVE_VERDICT = re.compile(
     r"未(?:查|存|留|见|匹配)|无(?:法|从|可|记录)|不能(?:查|看|确认|核实)|不(?:能|可)见|"
     r"(?:查|看|找|检索|搜)(?:不|未)(?:到|见|出)|(?:查|看|找)无"
 )
+_NO_STORAGE = r"(?:没(?:有)?|未|不)(?:完整|逐字)?(?:保存|保留|留存|留下|存储|存)(?:下|过)?"
+_VERBATIM_GROUP_RECORD = (
+    r"(?:(?:完整|原始|逐字|当时|这段|那段|这条|那条|群里|群内|群聊|群中|群)(?:的)?\s*)*"
+    r"(?:聊天记录|聊天原话|消息(?:的)?原[话文]|记录|原话|原文|聊天流水)"
+)
+_GROUP_STORAGE_NOTE = re.compile(
+    rf"{_NO_STORAGE}\s*{_VERBATIM_GROUP_RECORD}|"
+    rf"{_VERBATIM_GROUP_RECORD}\s*(?:我|这里)?{_NO_STORAGE}"
+)
 _PROOF = r"依据|根据|证据|凭据|佐证"
 _LACK_OF_PROOF = re.compile(
     rf"(?:没(?:有)?|毫无|并无|全无|缺(?:少|乏)|不具备)(?:任何|一点|丝毫|一丁点儿?)?(?:的)?(?:{_PROOF})"
@@ -54,12 +63,14 @@ _SAFE_REPLY = "刚才那段接得不对。你告诉我想从哪一句接着，�
 _CLAUSES = re.compile(r"[。！？!？；;\n]+")
 
 
-def _requires_evidence(reply, record_context, *, reply_context=False):
+def _requires_evidence(reply, record_context, *, reply_context=False, group_memory_recall=False):
     """Identify a verdict by its subject, predicate and asserted relationship."""
     for clause in _CLAUSES.split(reply):
+        # Ignore a storage caveat for admitted group summaries, preserving other claims in the clause.
+        record_claim = _GROUP_STORAGE_NOTE.sub("", clause) if group_memory_recall else clause
         lack_of_proof = _LACK_OF_PROOF.search(clause)
-        record_verdict = _CHAT_RECORD_REF.search(clause) or (record_context and not lack_of_proof)
-        if record_verdict and _NEGATIVE_VERDICT.search(clause):
+        record_verdict = _CHAT_RECORD_REF.search(record_claim) or (record_context and not lack_of_proof)
+        if record_verdict and _NEGATIVE_VERDICT.search(record_claim):
             return "record"
         if not (reply_context or _SELF_REPLY.search(clause)):
             continue
@@ -83,13 +94,13 @@ def _verified_reply(quote, subject):
     if quote and quote.get("status") == "found":
         sender = "我" if quote["sender"] == "assistant" else "你"
         label = "引用片段（已截断）" if quote.get("truncated") else "原话"
-        verified = f"我能核实，引用的是{sender}之前说的话。{label}：\n> " + quote["text"].replace("\n", "\n> ") + "\n\n"
+        verified = f"我能核实，引用的是{sender}之前说的话。{label}：「{quote['text']}」\n\n"
     unknown = ("我无法核实你问的聊天记录。" if subject == "record"
                else "我无法核实当时为什么会这样回答。")
     return verified + unknown
 
 
-def guard_grounding(reply, user_text, history, quote=None, *, trace=None):
+def guard_grounding(reply, user_text, history, quote=None, *, group_memory_recall=False, trace=None):
     # Queries with a verified answer use the local factual renderer before reaching
     # this guard. Quote presence alone cannot support an absence or a diagnosis.
     from language.chat_recall import is_recall_question
@@ -101,12 +112,18 @@ def guard_grounding(reply, user_text, history, quote=None, *, trace=None):
             quoted_recall = is_recall_question(quote["text"])
         elif quote.get("sender") == "assistant":
             quoted_recall = is_short_reference(user_text)
-    record_context = is_recall_question(user_text) or quoted_recall
+    # A negative fact in an admitted group summary isn't a verdict about the transcript.
+    recent_topic_question = bool(
+        re.search(r"(刚才|刚刚|前面).{0,6}(聊|说)(了|到)?(什么|啥|哪)", user_text)
+    )
+    record_context = not group_memory_recall and (is_recall_question(user_text) or quoted_recall)
+    if recent_topic_question and len(history) >= 2:
+        record_context = False
     reply_context = record_context or bool(
         _REPLY_REPAIR_REQUEST.search(user_text) and any(item.role == "assistant" for item in history)
     )
     claim = _requires_evidence(
-        reply, record_context, reply_context=reply_context,
+        reply, record_context, reply_context=reply_context, group_memory_recall=group_memory_recall,
     )
     if claim:
         if trace is not None:

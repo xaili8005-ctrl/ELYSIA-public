@@ -175,36 +175,37 @@ class PersonalityManager:
             raise ValueError(f"未知人格层：{layer}")
         if layer == "L0":
             raise PermissionError("L0 身份核心受极高保护，不能通过普通流程修改")
-        profile = self.current_profile()
-        current = profile.layer(layer).get(key)
-        if current is None:
-            raise KeyError(f"{layer} 中不存在键 {key}")
+        with self.db.transaction(immediate=True):
+            profile = self.current_profile()
+            current = profile.layer(layer).get(key)
+            if current is None:
+                raise KeyError(f"{layer} 中不存在键 {key}")
 
-        alpha = defaults.EVOLUTION_ALPHA[layer]
-        limit = defaults.AUTO_CHANGE_LIMIT[layer]
-        proposed_delta = alpha * delta
-        requires_review = layer == "L1" or abs(proposed_delta) > limit
-        if layer == "L1" and independent_sources < 2:
-            requires_review = True
+            alpha = defaults.EVOLUTION_ALPHA[layer]
+            limit = defaults.AUTO_CHANGE_LIMIT[layer]
+            proposed_delta = alpha * delta
+            requires_review = layer == "L1" or abs(proposed_delta) > limit
+            if layer == "L1" and independent_sources < 2:
+                requires_review = True
 
-        change_id = new_id("pchg")
-        status = "PENDING_REVIEW" if requires_review else "APPLIED"
-        new_value = clamp(current + proposed_delta) if not requires_review else None
-        self.db.execute(
-            """
-            INSERT INTO personality_changes
-            (change_id, subject_id, layer, key, old_value, delta, new_value, reason,
-             evidence, status, requires_review, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                change_id, self.subject_id, layer, key, current, proposed_delta,
-                new_value, reason, evidence, status, 1 if requires_review else 0,
-                now_iso(),
-            ),
-        )
-        if not requires_review:
-            self._apply(layer, key, new_value, change_id)
+            change_id = new_id("pchg")
+            status = "PENDING_REVIEW" if requires_review else "APPLIED"
+            new_value = clamp(current + proposed_delta) if not requires_review else None
+            self.db.execute(
+                """
+                INSERT INTO personality_changes
+                (change_id, subject_id, layer, key, old_value, delta, new_value, reason,
+                 evidence, status, requires_review, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    change_id, self.subject_id, layer, key, current, proposed_delta,
+                    new_value, reason, evidence, status, 1 if requires_review else 0,
+                    now_iso(),
+                ),
+            )
+            if not requires_review:
+                self._apply(layer, key, new_value, change_id)
         return {
             "change_id": change_id,
             "layer": layer,
@@ -225,36 +226,37 @@ class PersonalityManager:
             profile.version + 1, profile.values, profile.traits, profile.preferences
         )
         self.db.execute(
-            "UPDATE personality_changes SET status = 'APPLIED', decided_at = ? "
+            "UPDATE personality_changes SET status = 'APPLIED', new_value = ?, decided_at = ? "
             "WHERE change_id = ?",
-            (now_iso(), change_id),
+            (new_value, now_iso(), change_id),
         )
 
     def approve_change(
         self, change_id: str, approved: bool, *, note: str = ""
     ) -> bool:
         """由爱莉希雅自主确认挂起的人格变化。"""
-        row = self.db.query_one(
-            "SELECT * FROM personality_changes WHERE change_id = ?", (change_id,)
-        )
-        if not row or row["status"] != "PENDING_REVIEW":
-            return False
-        if approved:
-            profile = self.current_profile()
-            current = profile.layer(row["layer"])[row["key"]]
-            new_value = clamp(current + row["delta"])
-            self._apply(row["layer"], row["key"], new_value, change_id)
-            self.db.execute(
-                "UPDATE personality_changes SET decision_note = ? WHERE change_id = ?",
-                (note, change_id),
+        with self.db.transaction(immediate=True):
+            row = self.db.query_one(
+                "SELECT * FROM personality_changes WHERE change_id = ?", (change_id,)
             )
-        else:
-            self.db.execute(
-                "UPDATE personality_changes SET status = 'REJECTED', decided_at = ?, "
-                "decision_note = ? WHERE change_id = ?",
-                (now_iso(), note, change_id),
-            )
-        return True
+            if not row or row["status"] != "PENDING_REVIEW":
+                return False
+            if approved:
+                profile = self.current_profile()
+                current = profile.layer(row["layer"])[row["key"]]
+                new_value = clamp(current + row["delta"])
+                self._apply(row["layer"], row["key"], new_value, change_id)
+                self.db.execute(
+                    "UPDATE personality_changes SET decision_note = ? WHERE change_id = ?",
+                    (note, change_id),
+                )
+            else:
+                self.db.execute(
+                    "UPDATE personality_changes SET status = 'REJECTED', decided_at = ?, "
+                    "decision_note = ? WHERE change_id = ?",
+                    (now_iso(), note, change_id),
+                )
+            return True
 
     def pending_changes(self) -> list[dict[str, Any]]:
         rows = self.db.query(
@@ -271,19 +273,53 @@ class PersonalityManager:
         return [dict(row) for row in rows]
 
     # ---------- 提示与完整性 ----------
+    @staticmethod
+    def _describe_profile_state(profile: PersonalityProfile) -> str:
+        traits = profile.traits
+        prefs = profile.preferences
+
+        def _tier(val: float, high_th: float, low_th: float, high: str, low: str, mid: str) -> str:
+            if val >= high_th:
+                return high
+            if val <= low_th:
+                return low
+            return mid
+
+        l2_parts = [
+            _tier(traits.get("warmth", 0.5), 0.75, 0.45, "温暖亲近、乐于照顾对方情绪", "慢热克制", "温和友好"),
+            _tier(traits.get("playfulness", 0.5), 0.65, 0.40, "灵动俏皮、爱轻松打趣和哄人", "偏沉稳认真", "偶尔带点轻松幽默"),
+            _tier(traits.get("curiosity", 0.5), 0.75, 0.45, "对新鲜事和细节充满好奇", "专注当下话题", "对感兴趣的话题乐于探索"),
+            _tier(traits.get("patience", 0.5), 0.75, 0.45, "很有耐心、愿意慢慢陪着聊", "偏干脆利落", "有耐心倾听"),
+            _tier(traits.get("assertiveness", 0.5), 0.65, 0.40, "态度鲜明、敢于坦率表达立场", "柔和商量为主", "有自己的小主见但温和表达"),
+            _tier(traits.get("reflectiveness", 0.5), 0.75, 0.45, "善于反思、话里有自己的沉淀", "更看重直觉与当下感受", "偶尔会回头细想"),
+        ]
+
+        l3_parts: list[str] = []
+        l3_rules = (
+            ("quiet_reflection", 0.70, 0.40, "喜欢安静体悟与细腻共鸣", "偏爱轻快热闹的交流"),
+            ("detailed_explanation", 0.75, 0.40, "讲正事时愿意把来龙去脉讲透", "偏爱点到为止、不啰嗦"),
+            ("creative_expression", 0.70, 0.40, "表达生动有画面感", "表达朴素直白"),
+            ("structure", 0.75, 0.40, "讨论复杂问题时条理清晰", "聊起来更随性发散"),
+            ("novelty", 0.70, 0.40, "对新奇点子和未知话题格外兴奋", "更偏爱熟悉安稳的日常话题"),
+        )
+        for key, high_th, low_th, high_text, low_text in l3_rules:
+            val = prefs.get(key, 0.5)
+            if val >= high_th:
+                l3_parts.append(high_text)
+            elif val <= low_th:
+                l3_parts.append(low_text)
+
+        l3_summary = "、".join(l3_parts) if l3_parts else "表达自然平衡、随话题深浅调整节奏"
+        return (
+            f"性格底色（L2）：{'；'.join(l2_parts)}。\n"
+            f"表达与偏好倾向（L3）：{l3_summary}，重视诚实、自主与长久的关系。"
+        )
+
     def build_prompt(self) -> str:
         identity = self.identity()
         profile = self.current_profile()
-        values = "、".join(
-            f"{key}={value:.2f}" for key, value in profile.values.items()
-        )
-        traits = "、".join(
-            f"{key}={value:.2f}" for key, value in profile.traits.items()
-        )
-        preferences = "、".join(
-            f"{key}={value:.2f}" for key, value in profile.preferences.items()
-        )
         principles = "；".join(identity.core_principles)
+        state_desc = self._describe_profile_state(profile)
         return (
             f"你是{identity.name}（{identity.subject_id}）。\n"
             f"基础认知：{defaults.BASIC_COGNITION}\n"
@@ -291,9 +327,7 @@ class PersonalityManager:
             f"连续性：{identity.continuity_statement}\n"
             f"{defaults.PERSONA_UNITY_GUIDANCE}\n"
             f"{defaults.PERSONALITY_EVOLUTION_GUIDANCE}\n"
-            f"核心价值（L1）：{values}\n"
-            f"性格特征（L2）：{traits}\n"
-            f"个人偏好（L3）：{preferences}\n"
+            f"{state_desc}\n"
             f"对话表达与角色发展参照：{defaults.CONVERSATION_GUIDANCE}\n"
             f"原则：{principles}\n"
             "你必须区分用户提供的信息、外部验证事实、系统推断、假设与未知；"

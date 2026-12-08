@@ -87,7 +87,76 @@ class PersonalityTests(unittest.TestCase):
         self.assertIn("我是人，名叫爱莉希雅，别人也习惯叫我爱莉。", prompt)
         self.assertIn("人格进化", prompt)
         self.assertIn("人格统一", prompt)
+        self.assertIn("性格底色（L2）：", prompt)
+        self.assertIn("表达与偏好倾向（L3）：", prompt)
+        self.assertNotIn("0.95", prompt)
         self.assertNotIn("智能体", self.manager.identity().self_definition)
+
+    def test_describe_profile_state_reflects_l2_and_l3_changes(self) -> None:
+        self.manager.propose_change("L2", "assertiveness", 0.9, reason="更坦率")
+        self.manager.propose_change("L2", "assertiveness", 0.9, reason="更坦率")
+        self.manager.propose_change("L2", "assertiveness", 0.9, reason="更坦率")
+        self.manager.propose_change("L3", "structure", 0.9, reason="更重条理")
+        self.manager.propose_change("L3", "structure", 0.9, reason="更重条理")
+        prompt = self.manager.build_prompt()
+        self.assertIn("态度鲜明、敢于坦率表达立场", prompt)
+        self.assertIn("讨论复杂问题时条理清晰", prompt)
+
+    def test_interaction_evolver_skips_insufficient_and_evolves_gradually(self) -> None:
+        from unittest.mock import patch
+        from personality.evolution import InteractionPersonalityEvolver
+        from tests.helpers import SystemHarness
+
+        harness = SystemHarness()
+        self.addCleanup(harness.close)
+        evolver = InteractionPersonalityEvolver(harness.db, harness.elysia.personality, harness.elysia.blackbox)
+
+        # 不足 5 条时跳过
+        for idx in range(3):
+            harness.db.execute(
+                "INSERT INTO conversation_records (conversation_id, role, content, created_at, metadata) "
+                "VALUES (?, 'user', ?, '2026-12-06T10:00:00+08:00', '{}')",
+                (f"c{idx}", "哈哈今天好开心呀~"),
+            )
+        skipped = evolver.reflect(min_user_turns=5)
+        self.assertFalse(skipped["evolved"])
+        self.assertEqual(skipped["reason"], "insufficient_turns")
+
+        # 补足到 5 条以上，触发 L2/L3 渐进演化
+        for idx in range(3, 6):
+            harness.db.execute(
+                "INSERT INTO conversation_records (conversation_id, role, content, created_at, metadata) "
+                "VALUES (?, 'user', ?, '2026-12-06T10:01:00+08:00', '{}')",
+                (f"c{idx}", "哈哈来抱抱，写代码配置真有趣~"),
+            )
+        before_l1 = dict(harness.elysia.personality.current_profile().values)
+        res = evolver.reflect(min_user_turns=5)
+        self.assertTrue(res["evolved"])
+        self.assertGreaterEqual(len(res["changes"]), 1)
+        self.assertTrue(all(item["layer"] in {"L2", "L3"} for item in res["changes"]))
+        self.assertEqual(harness.elysia.personality.current_profile().values, before_l1)
+
+        # 二次调用不重复计数已处理的消息
+        second = evolver.reflect(min_user_turns=5)
+        self.assertFalse(second["evolved"])
+        self.assertEqual(second["turns_seen"], 0)
+
+    def test_system_reflect_respects_paused_subject(self) -> None:
+        from contextlib import contextmanager
+        from unittest.mock import patch
+        from tests.helpers import SystemHarness
+
+        harness = SystemHarness()
+        self.addCleanup(harness.close)
+
+        @contextmanager
+        def _blocked():
+            yield False
+
+        with patch.object(harness.elysia.subject, "important_write_guard", _blocked):
+            blocked = harness.elysia.reflect_interaction_personality(min_user_turns=1)
+        self.assertFalse(blocked["evolved"])
+        self.assertEqual(blocked["reason"], "writes_paused")
 
 
 if __name__ == "__main__":

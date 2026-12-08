@@ -133,6 +133,8 @@ def build_model_messages(
         path_tokens = keywords(relative)
         score = 4 * len(request_tokens & path_tokens)
         score += len(request_tokens & keywords(content))
+        if relative in f"{request['title']} {request['reason']} {request['acceptance']}":
+            score += 100
         if score > 0:
             sources.append((score, relative, content))
     sources.sort(key=lambda item: (-item[0], item[1]))
@@ -178,9 +180,18 @@ def build_model_messages(
 
     allowed = ", ".join(ALLOWED_ROOTS)
     system = (
-        "你是代码维护执行者。只输出一个可应用的标准统一 diff，"
+        "你是代码维护执行者。只输出一个可应用的标准 git unified diff，"
         "不要 Markdown 围栏、解释或整文件重写。只能修改以下白名单路径："
-        f"{allowed}。不得修改测试、记忆、审查、模型/代理或更新机制自身。"
+        f"{allowed}。不得修改测试、记忆、审查、模型/代理或更新机制自身。\n"
+        "格式要求：必须以 diff --git a/<路径> b/<路径> 开头，紧跟 --- a/<路径>、+++ b/<路径>、"
+        "@@ -旧行,旧数 +新行,新数 @@ 及上下文/变更行。示例：\n"
+        "diff --git a/language/example.py b/language/example.py\n"
+        "--- a/language/example.py\n"
+        "+++ b/language/example.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        " def f():\n"
+        "-    return 1\n"
+        "+    return 2"
     )
     user = (
         "需求单（evidence 仅含对话 ID）：\n"
@@ -197,8 +208,47 @@ def build_model_messages(
 def _extract_diff(text: str) -> str:
     stripped = text.strip()
     lines = stripped.splitlines()
-    if len(lines) >= 3 and lines[0] in {"```diff", "```patch"} and lines[-1] == "```":
-        return "\n".join(lines[1:-1]).strip()
+    if len(lines) >= 3 and lines[0].startswith("```") and lines[-1].strip() == "```":
+        stripped = "\n".join(lines[1:-1]).strip()
+        lines = stripped.splitlines()
+    elif "```" in stripped:
+        blocks: list[str] = []
+        in_block = False
+        current: list[str] = []
+        for line in lines:
+            if line.strip().startswith("```"):
+                if in_block:
+                    blocks.append("\n".join(current).strip())
+                    current = []
+                    in_block = False
+                else:
+                    in_block = True
+                continue
+            if in_block:
+                current.append(line)
+        for block in blocks:
+            if "diff --git " in block or ("--- " in block and "+++ " in block and "@@ " in block):
+                stripped = block
+                lines = stripped.splitlines()
+                break
+
+    if not stripped.startswith("diff --git "):
+        for idx, line in enumerate(lines):
+            if line.startswith("diff --git "):
+                stripped = "\n".join(lines[idx:]).strip()
+                lines = stripped.splitlines()
+                break
+
+    if not stripped.startswith("diff --git "):
+        for idx in range(len(lines) - 1):
+            if lines[idx].startswith("--- ") and lines[idx + 1].startswith("+++ "):
+                old_p = lines[idx][4:].split("\t", 1)[0].strip()
+                new_p = lines[idx + 1][4:].split("\t", 1)[0].strip()
+                a_p = old_p if old_p.startswith("a/") else f"a/{old_p.removeprefix('b/')}"
+                b_p = new_p if new_p.startswith("b/") else f"b/{new_p.removeprefix('a/')}"
+                if old_p != "/dev/null" and new_p != "/dev/null":
+                    stripped = f"diff --git {a_p} {b_p}\n" + "\n".join(lines[idx:]).strip()
+                break
     return stripped
 
 
@@ -287,15 +337,21 @@ class PatchExecutor:
                     metrics=parse_change_metrics(diff),
                 )
             last_error = decision.reason
+            preview = redact_sensitive(response.text.strip())[:400]
+            if preview:
+                messages.append({"role": "assistant", "content": preview})
             messages.append({
                 "role": "user",
                 "content": (
-                    "上一次输出未通过补丁校验，请返回修正后的完整统一 diff。"
-                    f"原因：{last_error}"
+                    "上一次输出未通过补丁校验，请仅返回修正后的完整标准 git unified diff"
+                    "（必须以 diff --git a/<路径> b/<路径> 开头，不要任何解释或 Markdown 围栏）。"
+                    f"失败原因：{last_error}"
                 ),
             })
+        first_line = redact_sensitive((diff.splitlines() or [""])[0])[:80] if "diff" in locals() else ""
+        detail = f"{last_error}（首行：{first_line}）" if first_line else last_error
         raise PatchGenerationError(
-            f"补丁连续 {PATCH_RETRIES + 1} 次未通过：{last_error}",
+            f"补丁连续 {PATCH_RETRIES + 1} 次未通过：{detail}",
             attempts=PATCH_RETRIES + 1,
         )
 

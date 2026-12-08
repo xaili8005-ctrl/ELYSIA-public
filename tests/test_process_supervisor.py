@@ -29,7 +29,7 @@ HTTPServer(('127.0.0.1', int(sys.argv[1])), Handler).serve_forever()
 @unittest.skipUnless(os.name == "nt", "Windows process supervision")
 class ProcessSupervisorTests(unittest.TestCase):
     def test_restarts_process_respects_release_lock_and_pause_and_stops_crash_loop(self):
-        with tempfile.TemporaryDirectory() as folder:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
             state = Path(folder)
             lock, paused = state / "release.lock", state / "paused"
             config = state / "config.json"

@@ -55,6 +55,7 @@ def select_context(
 ) -> ContextSelection:
     max_items = max(1, int(max_items))
     max_chars = max(1, int(max_chars))
+    # item_overhead 按每条入选历史消息计入字符预算。
     now = time.time() if now is None else now
     history = tuple(history)
     if not history:
@@ -104,7 +105,7 @@ def select_context(
             remaining -= cost
         selected.sort(key=lambda item: (item.stamp, item.id))
         return ContextSelection(
-            selected, {item.id: protected[item.id] for item in selected},
+            tuple(selected), {item.id: protected[item.id] for item in selected},
             len(history), len(selected), sum(len(item.text) for item in selected),
             len(history) - len(selected), "protected_budget_exceeded",
         )

@@ -1,4 +1,4 @@
-from io import BytesIO
+﻿from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -51,6 +51,8 @@ class ModelProfileTests(unittest.TestCase):
                     self.assertEqual(body["thinking"], {"type": "disabled"})
                 self.assertEqual(body.get("response_format"),
                                  {"type": response_format} if response_format else None)
+                if name == "chat":
+                    self.assertEqual(body.get("frequency_penalty"), 0.2)
 
     def test_adapter_sends_profile_and_rejects_length_truncation(self):
         adapter = self.adapter()
@@ -64,6 +66,7 @@ class ModelProfileTests(unittest.TestCase):
         body = json.loads(request.data)
         self.assertEqual(body["max_tokens"], 512)
         self.assertEqual(body["temperature"], 0.7)
+        self.assertEqual(body["frequency_penalty"], 0.2)
         self.assertEqual(body["thinking"], {"type": "disabled"})
         self.assertNotIn("top_p", body)
 

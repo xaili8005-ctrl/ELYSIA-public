@@ -82,7 +82,7 @@ class EvidenceExpressionTests(unittest.TestCase):
         prompt = generate.call_args.args[0][0]["content"]
         self.assertEqual(result["plan"]["mode"], "converse")
         self.assertIn("普通分享直接承接，不追问来源、身份或是否继续", prompt)
-        self.assertIn("本轮直接回应，不要提出问句或要求用户继续说明", prompt)
+        self.assertIn("不要用客服式或采访式追问收尾，自然聊天的轻反问、打趣或接梗可以保留", prompt)
         self.assertIn("不要预先声称已经记住、保存、更正或完成写入", prompt)
         self.assertIn("准备、预约、进行中和完成不得互相替换", prompt)
         self.assertFalse(generate.call_args.kwargs["context"]["is_question"])

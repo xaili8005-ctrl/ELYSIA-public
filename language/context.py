@@ -11,15 +11,24 @@ from datetime import datetime, timezone
 from core.utils import json_loads
 from language.contracts import TurnContext, TurnMessage, TurnRequest
 from storage.database import Database
-from language.chat_recall import ChatHistoryQuery, is_time_recall, time_range, stamp
-from language.quoted_message import is_short_reference
+from language.chat_recall import ChatHistoryQuery, group_recall_query, is_time_recall, time_range, stamp
+from language.quoted_message import UNSUPPORTED_TYPES, is_short_reference
 from core.utils import now
 
 
 class ConversationContextProvider:
-    def __init__(self, db: Database, *, history_limit: int = 6, max_chars: int = 12000, recall_config=None) -> None:
+    def __init__(self, db: Database, *, history_limit: int | None = None, max_chars: int = 12000, recall_config=None) -> None:
+        import os
+        if history_limit is not None:
+            resolved_limit = history_limit
+        else:
+            raw_limit = os.getenv("DH_HISTORY_LIMIT", "").strip()
+            try:
+                resolved_limit = int(raw_limit) if raw_limit else 6
+            except ValueError:
+                resolved_limit = 6
         self.db = db
-        self.history_limit = max(1, history_limit)
+        self.history_limit = max(1, resolved_limit)
         self.max_chars = max(1, max_chars)
         self.chat_history = ChatHistoryQuery(db, recall_config)
 
@@ -78,7 +87,9 @@ class ConversationContextProvider:
         recall = None
         query_attempted = False
         recall_text = request.text
-        from_quote = bool(request.conversation_id.startswith("qq:private:") and is_short_reference(request.text)
+        skip_private_recall = request.allow_group_memory_recall and bool(group_recall_query(request.text, quoted_message))
+        from_quote = bool(not skip_private_recall and request.conversation_id.startswith("qq:private:")
+                          and is_short_reference(request.text)
                           and quoted_message and quoted_message.get("status") == "found"
                           and quoted_message.get("sender") == "user"
                           and is_time_recall(quoted_message["text"]))
@@ -86,7 +97,7 @@ class ConversationContextProvider:
             recall_text = quoted_message["text"]
         if from_quote and quoted_message.get("truncated"):
             recall = {"queried": False, "error": "quote_question_incomplete"}
-        elif from_quote or is_time_recall(request.text):
+        elif not skip_private_recall and (from_quote or is_time_recall(request.text)):
             try:
                 reference = stamp(reference_at) if reference_at else now()
                 if from_quote:
@@ -111,4 +122,28 @@ class ConversationContextProvider:
                                                        else "chat_history_unavailable")}
         return TurnContext(request, tuple(reversed(history)), truncated, reference_at=reference_at,
                            chat_recall=recall, quoted_message=quoted_message, recall_from_quote=from_quote,
-                           recall_query_text=recall_text if from_quote else None, chat_query_attempted=query_attempted)
+                           recall_query_text=recall_text if from_quote else None, chat_query_attempted=query_attempted,
+                           private_events=self._private_events(request, anchor, reference_at))
+
+    def _private_events(self, request, anchor, reference_at):
+        if not request.conversation_id.startswith("qq:private:"):
+            return ()
+        reference = reference_at or now().isoformat()
+        rows = self.db.query(
+            "SELECT conversation_id, metadata, created_at FROM conversation_records "
+            "WHERE role = 'private_event' AND json_extract(metadata, '$.session_id') = ? "
+            "AND (? IS NULL OR rowid < ?) "
+            "AND julianday(created_at) BETWEEN julianday(?, '-30 minutes') AND julianday(?) "
+            "ORDER BY rowid DESC LIMIT 3",
+            (request.conversation_id, anchor, anchor, reference, reference),
+        )
+        events = []
+        for row in reversed(rows):
+            metadata = json_loads(row["metadata"], {})
+            labels = [UNSUPPORTED_TYPES[value] for value in metadata.get("unsupported_types", [])
+                      if value in UNSUPPORTED_TYPES]
+            if labels:
+                content = (f"用户发来一条{labels[0]}，未能读取。" if len(labels) == 1
+                           else f"用户发来一条含有{'、'.join(labels)}的消息，未能读取。")
+                events.append(TurnMessage(row["conversation_id"], "private_event", content, row["created_at"]))
+        return tuple(events)

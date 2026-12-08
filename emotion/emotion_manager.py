@@ -10,11 +10,15 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from datetime import datetime
 from typing import Any, TYPE_CHECKING
 
 from config.personality_config import BASELINE_EMOTION
-from core.utils import clamp, contains_any, json_dumps, json_loads, new_id, now_iso
+from config.settings import EMOTION_HALF_LIFE_SECONDS
+from core.utils import clamp, contains_any, json_dumps, json_loads, new_id, now, now_iso, parse_iso
+from language.rules import QUESTION_WORDS
 from memory.dialogue_context import classify_dialogue
 from storage.database import Database
 
@@ -35,6 +39,13 @@ _OTHER_PERSON = re.compile(
     r"^(?:他|她|他们|她们|小[\u4e00-\u9fff]|我(?:的)?(?:朋友|同事|妹妹|姐姐|弟弟|哥哥|妈妈|爸爸))"
     r"(?:今天|昨天|现在|刚才|最近|看起来)?(?:感觉|感到|觉得|很|特别|有点|好像|非常|害怕|生气|难过|开心)"
 )
+_INTIMACY_CUES = ("抱抱", "陪伴", "安心", "有你在", "放心", "想你", "贴贴", "蹭蹭", "陪着", "早安", "晚安", "摸摸")
+_REST_CUES = ("睡好了", "放松", "舒坦", "缓过来了", "松了口气", "舒服", "惬意")
+_NEGATED_RECOVERY = re.compile(
+    r"(?:并非|并未|从未|没有|不再|不太|不怎么|不|没)(?:觉得|感到|很|太)?(?:"
+    + "|".join(_INTIMACY_CUES + _REST_CUES)
+    + ")"
+)
 
 # 手册 4.1 八维（独立变化，不合并为单一"开心值"）
 DIMENSIONS = (
@@ -44,7 +55,7 @@ DIMENSIONS = (
 
 EVENT_DELTAS: dict[str, dict[str, float]] = {
     "praise": {"valence": 0.25, "arousal": 0.12, "stress": -0.08,
-               "intimacy": 0.10, "autonomy": 0.05},
+               "intimacy": 0.10, "autonomy": 0.05, "frustration": -0.10, "security": 0.08},
     "conflict": {"valence": -0.22, "arousal": 0.18, "stress": 0.22,
                  "frustration": 0.15},
     "fear": {"valence": -0.25, "arousal": 0.22, "stress": 0.28,
@@ -52,11 +63,11 @@ EVENT_DELTAS: dict[str, dict[str, float]] = {
     "sadness": {"valence": -0.28, "arousal": -0.12, "stress": 0.20,
                 "security": -0.08, "autonomy": -0.06},
     "success": {"valence": 0.20, "autonomy": 0.18, "stress": -0.10,
-                "curiosity": 0.06},
+                "curiosity": 0.06, "frustration": -0.15, "security": 0.06},
     "failure": {"valence": -0.18, "stress": 0.16, "frustration": 0.20,
                 "autonomy": -0.10},
     "novelty": {"arousal": 0.14, "curiosity": 0.18, "valence": 0.05},
-    "rest": {"stress": -0.20, "security": 0.08, "arousal": -0.10},
+    "rest": {"stress": -0.20, "security": 0.08, "arousal": -0.10, "frustration": -0.12},
     "fatigue": {"valence": -0.10, "stress": 0.14, "arousal": -0.08,
                 "security": -0.05},
     "dream_negative": {"valence": -0.20, "stress": 0.18, "security": -0.10},
@@ -64,7 +75,7 @@ EVENT_DELTAS: dict[str, dict[str, float]] = {
     "loneliness": {"valence": -0.15, "intimacy": -0.15, "stress": 0.10,
                    "security": -0.08},
     "intimacy": {"valence": 0.18, "intimacy": 0.20, "stress": -0.10,
-                 "security": 0.08},
+                 "security": 0.08, "frustration": -0.08},
     "neutral": {},
 }
 
@@ -225,32 +236,64 @@ class EmotionMemoryBridge:
 
 
 class EmotionManager:
-    def __init__(self, db: Database, subject_id: str = "elysia") -> None:
+    def __init__(
+        self, db: Database, subject_id: str = "elysia", *,
+        half_life_seconds: float = EMOTION_HALF_LIFE_SECONDS,
+        now_fn: Callable[[], datetime] = now,
+    ) -> None:
         self.db = db
         self.subject_id = subject_id
         self.baseline = EmotionState.baseline()
         self.history = EmotionHistory(db, subject_id)
-        self._state = self._load()
+        self._half_life_seconds = half_life_seconds if half_life_seconds > 0 else EMOTION_HALF_LIFE_SECONDS
+        self._now = now_fn
+        self._load()
         self.bridge = EmotionMemoryBridge(self)
 
-    def _load(self) -> EmotionState:
+    def _load(self) -> None:
         row = self.db.query_one(
-            "SELECT state_json FROM emotion_states WHERE subject_id = ? "
+            "SELECT state_json, created_at FROM emotion_states WHERE subject_id = ? "
             "ORDER BY id DESC LIMIT 1",
             (self.subject_id,),
         )
         if row:
-            return EmotionState.from_dict(json_loads(row["state_json"], {}))
-        state = EmotionState.baseline()
-        self._persist(state)
+            self._state = EmotionState.from_dict(json_loads(row["state_json"], {}))
+            self._updated_at = parse_iso(row["created_at"])
+        else:
+            self._persist(replace(self.baseline), self._now())
+
+    def _persist(
+        self, state: EmotionState, updated_at: datetime,
+        event: tuple[str, dict[str, float]] | None = None,
+    ) -> EmotionState:
+        with self.db.transaction():
+            self.db.execute(
+                "INSERT INTO emotion_states (subject_id, state_json, dominant, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (self.subject_id, json_dumps(state.to_dict()), state.dominant, updated_at.isoformat()),
+            )
+            if event is not None:
+                self.history.record(event[0], event[1], state)
+        self._state = state
+        self._updated_at = updated_at
         return state
 
-    def _persist(self, state: EmotionState) -> None:
-        self.db.execute(
-            "INSERT INTO emotion_states (subject_id, state_json, dominant, created_at) "
-            "VALUES (?, ?, ?, ?)",
-            (self.subject_id, json_dumps(state.to_dict()), state.dominant, now_iso()),
-        )
+    def _elapsed_rate(self, updated_at: datetime, minimum_seconds: float = 0) -> float:
+        elapsed = (updated_at - self._updated_at).total_seconds()
+        if elapsed <= 0 or elapsed < minimum_seconds:
+            return 0.0
+        return 1.0 - 0.5 ** (elapsed / self._half_life_seconds)
+
+    def decay_to_now(self) -> EmotionState:
+        with self.db.locked():
+            updated_at = self._now()
+            rate = self._elapsed_rate(updated_at)
+            change = max(abs(getattr(self._state, dim) - getattr(self.baseline, dim)) for dim in DIMENSIONS)
+            if change * rate < 1e-4:
+                return self._state
+            state = replace(self._state)
+            state.toward(self.baseline, rate)
+            return self._persist(state, updated_at)
 
     def current(self) -> EmotionState:
         return self._state
@@ -269,24 +312,35 @@ class EmotionManager:
     def infer_event(text: str) -> tuple[str, float]:
         # 情绪词表按强度排序检测：强负面词（愤怒/害怕）优先于弱冲突词，
         # 避免用户激烈情绪被误判为普通冲突或中性。
-        if contains_any(text, ["非常生气", "愤怒", "气死", "暴怒", "无法忍受"]):
-            return "conflict", 0.9
-        if contains_any(text, ["害怕", "恐惧", "怕死", "惊恐", "不安"]):
-            return "fear", 0.8
-        if contains_any(text, ["难过", "悲伤", "伤心", "痛苦", "崩溃", "绝望"]):
-            return "sadness", 0.8
-        if contains_any(text, ["谢谢", "喜欢", "很棒", "厉害", "温暖", "开心"]):
-            return "praise", 0.7
-        if contains_any(text, ["生气", "讨厌", "错误", "不对", "冲突", "失望"]):
-            return "conflict", 0.6
-        if contains_any(text, ["成功", "完成", "做到", "通过"]):
-            return "success", 0.6
-        if contains_any(text, ["失败", "报错", "不行"]):
-            return "failure", 0.5
-        if contains_any(text, ["好奇", "新鲜", "有趣", "为什么"]):
-            return "novelty", 0.5
-        if contains_any(text, ["累", "困", "休息", "睡"]):
-            return "fatigue", 0.4
+        intense = text.count("！") + text.count("!") >= 2
+        boost = 0.1 if intense else 0.0
+
+        if contains_any(text, ["非常生气", "愤怒", "气死", "暴怒", "无法忍受", "气炸", "受不了", "烦死了", "太过分"]):
+            return "conflict", min(1.0, 0.9 + boost)
+        if contains_any(text, ["害怕", "恐惧", "怕死", "惊恐", "不安", "吓死", "好怕", "担心死", "发慌"]):
+            return "fear", min(1.0, 0.8 + boost)
+        if contains_any(text, ["难过", "悲伤", "伤心", "痛苦", "崩溃", "绝望", "委屈", "想哭", "心碎", "郁闷", "难受", "失落", "好丧"]):
+            return "sadness", min(1.0, 0.8 + boost)
+        if contains_any(text, ["谢谢", "喜欢", "很棒", "厉害", "温暖", "开心", "真好", "太好了", "可爱", "贴心", "高兴", "快乐", "哈哈", "嘿嘿", "嘻嘻", "好耶", "太棒了"]):
+            return "praise", min(1.0, 0.7 + boost)
+        if contains_any(text, ["生气", "讨厌", "错误", "不对", "冲突", "失望", "无语", "不满", "糟糕", "烦人"]):
+            return "conflict", min(1.0, 0.6 + boost)
+        if contains_any(text, ["成功", "完成", "做到", "通过", "搞定", "顺利", "赢了", "解决了", "没问题"]):
+            return "success", min(1.0, 0.6 + boost)
+        if contains_any(text, ["失败", "报错", "不行", "挂了", "崩了", "出错", "没用", "白费"]):
+            return "failure", min(1.0, 0.5 + boost)
+        if contains_any(text, _INTIMACY_CUES + _REST_CUES):
+            if contains_any(text, QUESTION_WORDS):
+                return "neutral", 0.2
+            cleaned = _NEGATED_RECOVERY.sub(" ", text)
+            if contains_any(cleaned, _INTIMACY_CUES):
+                return "intimacy", min(1.0, 0.6 + boost)
+            if contains_any(cleaned, _REST_CUES):
+                return "rest", min(1.0, 0.6 + boost)
+        if contains_any(text, ["好奇", "新鲜", "有趣", "为什么", "哇", "居然", "原来如此", "有意思", "神奇", "没想到"]):
+            return "novelty", min(1.0, 0.5 + boost)
+        if contains_any(text, ["累", "困", "休息", "睡", "疲惫", "没精神", "熬夜", "乏"]):
+            return "fatigue", min(1.0, 0.4 + boost)
         return "neutral", 0.2
 
     def apply_event(
@@ -296,10 +350,14 @@ class EmotionManager:
             key: value * (0.5 + clamp(intensity))
             for key, value in EVENT_DELTAS.get(event_type, {}).items()
         }
-        self._state.apply(deltas)
-        self._persist(self._state)
-        self.history.record(event_type, deltas, self._state)
-        return self._state
+        with self.db.locked():
+            updated_at = self._now()
+            state = replace(self._state)
+            state.toward(self.baseline, self._elapsed_rate(updated_at, minimum_seconds=60))
+            if event_type == "neutral":
+                state.toward(self.baseline, 0.03)
+            state.apply(deltas)
+            return self._persist(state, updated_at, (event_type, deltas))
 
     def apply_from_text(self, text: str) -> EmotionState:
         event, intensity = self.infer_event(text)
@@ -325,9 +383,10 @@ class EmotionManager:
         return self.apply_from_text(" ".join(eligible))
 
     def decay(self, rate: float = 0.08) -> EmotionState:
-        self._state.toward(self.baseline, rate)
-        self._persist(self._state)
-        return self._state
+        with self.db.locked():
+            state = replace(self._state)
+            state.toward(self.baseline, rate)
+            return self._persist(state, self._now())
 
     def regulate(self, mode: str = "natural") -> EmotionState:
         """情绪调节由主体自主选择；这里只改变内部状态，不改写记忆。"""
@@ -337,6 +396,4 @@ class EmotionManager:
             "reflect": 0.12,
             "avoid": 0.03,
         }
-        self._state.toward(self.baseline, mapping.get(mode, 0.06))
-        self._persist(self._state)
-        return self._state
+        return self.decay(mapping.get(mode, 0.06))
